@@ -307,6 +307,8 @@ const REBOW_FALL = 0.004;
 const REBOW_RISE = 0.012;
 
 class Voice {
+  tuningDelay = 0;
+  pan = 0;
   active = false;
   part = 0;
   key = 0;
@@ -385,6 +387,11 @@ export class BowedEngine implements InstrumentEngine {
   private bodyL = new Float32Array(BLOCK * OVERSAMPLE);
   private bodyR = new Float32Array(BLOCK * OVERSAMPLE);
   private body: Body;
+  /** 定位の差分だけを同じ胴の特性で鳴らし、左右の出力に逆符号で足す。 */
+  private violinSide?: Body;
+  private sideBus = new Float32Array(BLOCK * OVERSAMPLE);
+  private sideL = new Float32Array(BLOCK * OVERSAMPLE);
+  private sideR = new Float32Array(BLOCK * OVERSAMPLE);
   /** 2 倍の周波数から出力の周波数に落とすフィルターの履歴（左右）。 */
   private historyL = new Float64Array(DECIMATION.length);
   private historyR = new Float64Array(DECIMATION.length);
@@ -404,6 +411,7 @@ export class BowedEngine implements InstrumentEngine {
     this.mask = size - 1;
     for (let i = 0; i < MAX_VOICES; i++) this.voices.push(new Voice(size));
     this.body = new Body(this.fs, this.instrument);
+    if (instrument === "violin") this.violinSide = new Body(this.fs, this.instrument);
     this.forceCoef = 1 - Math.exp(-1 / (FORCE_TIME * this.fs));
     this.releaseCoef = 1 - Math.exp(-1 / (RELEASE_TIME * this.fs));
     for (let key = MIN_KEY; key <= MAX_KEY; key++) this.params.set(key, computeStringParams(key, this.fs, this.instrument));
@@ -447,7 +455,7 @@ export class BowedEngine implements InstrumentEngine {
       voice.seed = (this.clock * 2654435761 + key * 97 + 1) >>> 0 || 1;
     }
     voice.sp = sp;
-    voice.toneCoef = 1 - Math.exp((-2 * Math.PI * toneCutoff(velocity, sp.f0, this.instrument.toneScale)) / this.fs);
+    let cutoff = toneCutoff(velocity, sp.f0, this.instrument.toneScale);
     voice.released = false;
     voice.kill = 0;
     voice.quiet = 0;
@@ -463,7 +471,19 @@ export class BowedEngine implements InstrumentEngine {
     voice.bowVelTarget = bowVelocity(velocity);
     voice.forceTarget = bowForce(velocity, key);
     // 弱い音ほど、弓をゆっくり動かし始める。
-    const attack = interp(velocity, [[20, 0.07], [127, 0.025]]) * interp(key, ATTACK_BY_KEY);
+    let attack = interp(velocity, [[20, 0.07], [127, 0.025]]) * interp(key, ATTACK_BY_KEY);
+    if (this.violinSide) {
+      // パートごとの調弦・座席は固定し、各運弓には小さな差だけを加える。
+      // スケジューラの時刻は共有するので、速い連打やスラーの境目もずれない。
+      const player = Math.sin(part * 2.4);
+      const stroke = 2 * this.random(voice) - 1;
+      const cents = 3.2 * player + 0.65 * stroke;
+      voice.tuningDelay = (this.fs / sp.f0) * (2 ** (-cents / 1200) - 1);
+      voice.pan = -0.28 * player;
+      attack *= 1 + 0.12 * player + 0.06 * stroke;
+      cutoff *= 1 + 0.06 * player + 0.025 * stroke;
+    }
+    voice.toneCoef = 1 - Math.exp((-2 * Math.PI * cutoff) / this.fs);
     voice.attackCoef = 1 - Math.exp(-1 / (attack * this.fs));
     // ビブラートの速さと始まりの位相は、音ごとに少し変える。
     voice.vibratoRate = previous?.vibratoRate ?? this.instrument.vibratoRate * (0.94 + 0.12 * this.random(voice));
@@ -599,8 +619,16 @@ export class BowedEngine implements InstrumentEngine {
       this.idle += inner;
     }
     bus.fill(0, 0, inner);
+    if (this.violinSide) this.sideBus.fill(0, 0, inner);
     for (const v of this.voices) if (v.active) this.renderVoice(v, inner);
     this.body.process(bus, bodyL, bodyR, inner);
+    if (this.violinSide) {
+      this.violinSide.process(this.sideBus, this.sideL, this.sideR, inner);
+      for (let i = 0; i < inner; i++) {
+        bodyL[i] -= this.sideL[i];
+        bodyR[i] += this.sideR[i];
+      }
+    }
 
     // 半分の帯域に絞ってから 1 つおきに取り出す。
     const taps = DECIMATION.length;
@@ -667,7 +695,7 @@ export class BowedEngine implements InstrumentEngine {
       if (v.lift > 0) v.lift--;
 
       // ビブラート: 指を揺らして弦長（ナット側の遅延）を変える。
-      let nutDelay = sp.nutDelay;
+      let nutDelay = sp.nutDelay + v.tuningDelay;
       const sinceStart = v.elapsed++ - vibratoStart;
       if (sinceStart > 0) {
         const depth = vibratoDepth * (sinceStart < vibratoRamp ? sinceStart / vibratoRamp : 1);
@@ -748,7 +776,9 @@ export class BowedEngine implements InstrumentEngine {
       } else {
         accent += (1 - accent) * accentRise;
       }
-      bus[i] += tone2 * gain * fade * accent;
+      const sample = tone2 * gain * fade * accent;
+      bus[i] += sample;
+      if (v.pan !== 0) this.sideBus[i] += sample * v.pan;
       const magnitude = fromBridgeRaw < 0 ? -fromBridgeRaw : fromBridgeRaw;
       if (magnitude > peak) peak = magnitude;
     }
