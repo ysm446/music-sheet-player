@@ -1,5 +1,5 @@
 /**
- * 擦弦楽器（バイオリン、ビオラ、チェロ）の物理モデル音源（DSP 本体）。
+ * 擦弦楽器（バイオリン、ビオラ、チェロ、コントラバス）の物理モデル音源（DSP 本体）。
  * 弦と弓のモデルは共通で、楽器ごとに胴の共鳴・音色・ビブラートを変える。
  *
  * Web Audio に依存しない。AudioWorklet（processor.ts）から使うほか、Node で単体で動かして検証できる。
@@ -25,8 +25,8 @@ import type { InstrumentEngine } from "../worklet/messages";
 const OVERSAMPLE = 2;
 const MAX_VOICES = 16;
 const BLOCK = 128;
-/** 発音できる範囲。チェロの最低音は C2（36）で、それより少し下まで鳴らせるようにしてある。 */
-const MIN_KEY = 28;
+/** 発音できる範囲。コントラバスの最低音（5 弦の C1 = 24）まで。 */
+const MIN_KEY = 24;
 const MAX_KEY = 108;
 
 /** 弦長に対する弓の位置（駒から）。 */
@@ -98,6 +98,15 @@ export const BOWED_INSTRUMENTS = {
     vibratoDepth: 0.005,
     vibratoDelay: 0.25,
     outGain: [[36, 2.2], [45, 1.6], [51, 1], [84, 1]],
+  },
+  contrabass: {
+    bodyScaleLow: 0.22,
+    bodyScaleHigh: 0.45,
+    toneScale: 0.45,
+    vibratoRate: 4.6,
+    vibratoDepth: 0.0035,
+    vibratoDelay: 0.3,
+    outGain: [[24, 2.8], [34, 2.2], [42, 1.7], [50, 1.1], [56, 1], [72, 1]],
   },
 } as const satisfies Record<string, BowedInstrument>;
 

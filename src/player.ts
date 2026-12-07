@@ -2,6 +2,7 @@ import { WorkletSynthesizer } from "spessasynth_lib";
 import processorUrl from "spessasynth_lib/dist/spessasynth_processor.min.js?url";
 import pianoProcessorUrl from "./piano/processor.ts?worker&url";
 import bowedProcessorUrl from "./bowed/processor.ts?worker&url";
+import harpsichordProcessorUrl from "./harpsichord/processor.ts?worker&url";
 import type { InstrumentMessage } from "./worklet/messages";
 import type { NoteEvent, Performance } from "./score";
 
@@ -11,6 +12,8 @@ const MODELS = {
   violin: { url: bowedProcessorUrl, processor: "violin-processor" },
   viola: { url: bowedProcessorUrl, processor: "viola-processor" },
   cello: { url: bowedProcessorUrl, processor: "cello-processor" },
+  contrabass: { url: bowedProcessorUrl, processor: "contrabass-processor" },
+  harpsichord: { url: harpsichordProcessorUrl, processor: "harpsichord-processor" },
 } as const;
 export type ModelEngine = keyof typeof MODELS;
 

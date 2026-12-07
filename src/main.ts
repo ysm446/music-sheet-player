@@ -101,6 +101,8 @@ const ENGINE_LABELS: Record<Engine, string> = {
   violin: "バイオリン（物理モデル）",
   viola: "ビオラ（物理モデル）",
   cello: "チェロ（物理モデル）",
+  contrabass: "コントラバス（物理モデル）",
+  harpsichord: "チェンバロ（物理モデル）",
 };
 
 /** 音源の選択は楽譜のファイル名とパートごとに覚えておく。 */
@@ -114,24 +116,29 @@ function engineKey(scoreName: string, partIndex: number): string {
  * バイオリンの名前には、チェロ（violoncello / violoncelle）を含めない。
  */
 const ENGINE_RULES: { engine: Engine; sound: string; name: RegExp; programs: number[] }[] = [
+  { engine: "contrabass", sound: "strings.contrabass", name: /contrabass|contrabbass|contrebasse|kontrabass|double ?bass|コントラバス/i, programs: [43] },
   { engine: "cello", sound: "strings.cello", name: /cello|violoncell|チェロ/i, programs: [42] },
   { engine: "viola", sound: "strings.viola", name: /viola|bratsche|ヴィオラ|ビオラ/i, programs: [41] },
   { engine: "violin", sound: "strings.violin", name: /violin|violon(?!c)|geige|fiddle|ヴァイオリン|バイオリン/i, programs: [40, 110] },
-  { engine: "piano", sound: "keyboard.piano", name: /piano|klavier|ピアノ/i, programs: [0, 1, 2, 3, 4, 5, 6, 7] },
+  { engine: "harpsichord", sound: "keyboard.harpsichord", name: /cembalo|harpsichord|clavecin|clavicembalo|チェンバロ|ハープシコード/i, programs: [6] },
+  { engine: "piano", sound: "keyboard.piano", name: /piano|klavier|ピアノ/i, programs: [0, 1, 2, 3, 4, 5, 7] },
 ];
 
 /**
- * 物理モデルのある楽器（ピアノ、バイオリン、ビオラ、チェロ）のパートは、選択がなければ物理モデルで鳴らす。
+ * 物理モデルのある楽器（ピアノ、チェンバロ、バイオリン、ビオラ、チェロ、コントラバス）のパートは、選択がなければ物理モデルで鳴らす。
  * 楽器は、instrument-sound（例: strings.violin）、パート名、MIDI の音色番号の順に見て決める。
  * MuseScore 4 の書き出しでは音色番号がどの楽器もピアノになることがあるので、音色番号は最後に見る。
  */
 function defaultEngine(part: Part, sound: string): Engine {
   if (part.isDrum) return "soundfont";
-  if (sound) return ENGINE_RULES.find((rule) => sound.startsWith(rule.sound))?.engine ?? "soundfont";
-  return (
-    ENGINE_RULES.find((rule) => rule.name.test(part.name)) ??
-    ENGINE_RULES.find((rule) => rule.programs.includes(part.program))
-  )?.engine ?? "soundfont";
+  const bySound = sound ? ENGINE_RULES.find((rule) => sound.startsWith(rule.sound)) : undefined;
+  if (bySound) return bySound.engine;
+  // 楽器の種類が合奏（strings.group など）の場合もあるので、合わなければパート名を見る（Violin 1 など）。
+  const byName = ENGINE_RULES.find((rule) => rule.name.test(part.name));
+  if (byName) return byName.engine;
+  // 楽器の種類が書いてある楽譜では、音色番号は当てにしない。
+  if (sound) return "soundfont";
+  return ENGINE_RULES.find((rule) => rule.programs.includes(part.program))?.engine ?? "soundfont";
 }
 
 function savedEngine(scoreName: string, part: Part, sound: string): Engine {
