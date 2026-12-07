@@ -1,5 +1,6 @@
 import type { Instrument, Note, OpenSheetMusicDisplay } from "opensheetmusicdisplay";
 import { Dynamics } from "./dynamics";
+import { Pedals, type PedalEvent } from "./pedal";
 
 /** OSMD の MidiInstrument.Percussion の値。 */
 const PERCUSSION = 128;
@@ -36,6 +37,8 @@ export interface Step {
 export interface Performance {
   parts: Part[];
   notes: NoteEvent[];
+  /** ダンパーペダルの操作（時刻順）。 */
+  pedals: PedalEvent[];
   steps: Step[];
   totalTime: number;
   /** 曲頭のテンポ（BPM）。テンポ変更の基準にする。 */
@@ -82,6 +85,7 @@ function drumKey(note: Note, instrument: Instrument, fallback: number): number {
 export function buildPerformance(osmd: OpenSheetMusicDisplay): Performance {
   const parts = buildParts(osmd);
   const dynamics = new Dynamics(osmd);
+  const pedals = new Pedals(osmd);
   const partIndexOf = new Map<Instrument, number>();
   osmd.Sheet.Instruments.forEach((inst, i) => partIndexOf.set(inst, i));
 
@@ -94,14 +98,23 @@ export function buildPerformance(osmd: OpenSheetMusicDisplay): Performance {
   let prevTimestamp = 0;
   let bpm = DEFAULT_BPM;
   let totalTime = 0;
+  /** ひとつ前の位置。次の位置に進んだときに、その間にあるペダル記号を演奏時刻に直す。 */
+  let prevStep: { source: number; seconds: number; secondsPerWhole: number; continuous: boolean } | undefined;
 
   while (!it.EndReached) {
     const timestamp = it.CurrentEnrolledTimestamp.RealValue;
+    const elapsed = Math.max(0, timestamp - prevTimestamp);
     // 全音符 = 4 拍。前の位置からの経過を、その間のテンポで秒に換算する。
-    seconds += Math.max(0, timestamp - prevTimestamp) * (240 / bpm);
+    seconds += elapsed * (240 / bpm);
     prevTimestamp = timestamp;
     if (it.CurrentBpm > 0) bpm = it.CurrentBpm;
     const secondsPerWhole = 240 / bpm;
+
+    // 楽譜上の位置が前の位置の続きでなければ、反復などで飛んでいる。
+    const source = it.CurrentSourceTimestamp.RealValue;
+    if (prevStep) pedals.advance(prevStep.source, elapsed, prevStep.seconds, prevStep.secondsPerWhole, prevStep.continuous);
+    const continuous = !!prevStep && Math.abs(source - (prevStep.source + elapsed)) < 1e-6;
+    prevStep = { source, seconds, secondsPerWhole, continuous };
 
     steps.push({ time: seconds, enrolledTime: timestamp, bpm });
 
@@ -138,12 +151,20 @@ export function buildPerformance(osmd: OpenSheetMusicDisplay): Performance {
   }
   osmd.cursor.reset();
 
+  totalTime = Math.max(totalTime, seconds);
+  if (prevStep) {
+    const rest = (totalTime - prevStep.seconds) / prevStep.secondsPerWhole;
+    pedals.advance(prevStep.source, rest, prevStep.seconds, prevStep.secondsPerWhole, prevStep.continuous);
+  }
+  pedals.finish(totalTime);
+
   notes.sort((a, b) => a.time - b.time);
   return {
     parts,
     notes,
+    pedals: pedals.events,
     steps,
-    totalTime: Math.max(totalTime, seconds),
+    totalTime,
     initialBpm: steps[0]?.bpm ?? DEFAULT_BPM,
   };
 }

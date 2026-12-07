@@ -1,9 +1,15 @@
 import { WorkletSynthesizer } from "spessasynth_lib";
 import processorUrl from "spessasynth_lib/dist/spessasynth_processor.min.js?url";
+import type { PianoMessage } from "./piano/messages";
+import pianoProcessorUrl from "./piano/processor.ts?worker&url";
 import type { Performance } from "./score";
+
+/** パートを鳴らす音源。soundfont はサンプル音源、piano はピアノの物理モデル。 */
+export type Engine = "soundfont" | "piano";
 
 type Controller = Parameters<WorkletSynthesizer["controllerChange"]>[1];
 const CC_VOLUME = 7 as Controller;
+const CC_SUSTAIN = 64 as Controller;
 const CC_ALL_SOUND_OFF = 120 as Controller;
 
 /** どれだけ先までシンセに予約するか（秒）。短いほど停止・ミュートの反応が速い。 */
@@ -15,17 +21,30 @@ const START_DELAY = LOOKAHEAD + 0.1;
 const LEGATO = 0.95;
 const MASTER_GAIN = 1.5;
 
+/** 音符の発音・消音、またはペダル（pedal が true のとき、on = 踏む）。 */
 interface TimedEvent {
   time: number;
   on: boolean;
   key: number;
   velocity: number;
   partIndex: number;
+  pedal?: boolean;
+}
+
+/** 同時刻のイベントを送る順番: 消音 → ペダル → 発音。 */
+function eventOrder(e: TimedEvent): number {
+  return e.pedal ? 1 : e.on ? 2 : 0;
 }
 
 export class Player {
   private ctx?: AudioContext;
+  private ctxReady?: Promise<AudioContext>;
   private synth?: WorkletSynthesizer;
+  private piano?: AudioWorkletNode;
+  /** パートごとの音源。指定のないパートは SoundFont。 */
+  private engines = new Map<number, Engine>();
+  /** いまペダルを踏んでいるパート（予約済みのイベントまで含めた状態）。 */
+  private pedalDown = new Set<number>();
   private performance?: Performance;
   private events: TimedEvent[] = [];
   private nextEventIndex = 0;
@@ -43,7 +62,7 @@ export class Player {
   }
 
   get isReady(): boolean {
-    return !!this.synth;
+    return !!this.synth || !!this.piano;
   }
 
   /** 曲頭からの現在位置（秒、テンポ 100% 換算）。 */
@@ -52,14 +71,35 @@ export class Player {
     return Math.max(this.startSongTime, this.startSongTime + (this.ctx.currentTime - this.startCtxTime) * this.rate);
   }
 
+  /** 音声出力と物理モデル音源を用意する。SoundFont がなくても物理モデルは鳴らせる。 */
+  async init(): Promise<void> {
+    await this.ensureContext();
+  }
+
+  private ensureContext(): Promise<AudioContext> {
+    this.ctxReady ??= (async () => {
+      const ctx = new AudioContext();
+      await ctx.audioWorklet.addModule(processorUrl);
+      await ctx.audioWorklet.addModule(pianoProcessorUrl);
+      const piano = new AudioWorkletNode(ctx, "piano-processor", { numberOfInputs: 0, outputChannelCount: [2] });
+      piano.connect(ctx.destination);
+      this.ctx = ctx;
+      this.piano = piano;
+      if (this.performance) this.applyParts();
+      return ctx;
+    })();
+    return this.ctxReady;
+  }
+
+  private postPiano(message: PianoMessage): void {
+    this.piano?.port.postMessage(message);
+  }
+
   async loadSoundFont(data: Uint8Array): Promise<void> {
-    if (!this.ctx) {
-      this.ctx = new AudioContext();
-      await this.ctx.audioWorklet.addModule(processorUrl);
-    }
+    const ctx = await this.ensureContext();
     if (!this.synth) {
-      this.synth = new WorkletSynthesizer(this.ctx);
-      this.synth.connect(this.ctx.destination);
+      this.synth = new WorkletSynthesizer(ctx);
+      this.synth.connect(ctx.destination);
       // 既定のままだと小さめなので少し持ち上げる（大編成で割れない程度）
       this.synth.setSystemParameter("gain", MASTER_GAIN);
     }
@@ -77,31 +117,79 @@ export class Player {
       this.events.push({ time: n.time, on: true, key: n.key, velocity: n.velocity, partIndex: n.partIndex });
       this.events.push({ time: n.time + n.duration * LEGATO, on: false, key: n.key, velocity: 0, partIndex: n.partIndex });
     }
+    for (const p of performance.pedals) {
+      this.events.push({ time: p.time, on: p.down, key: 0, velocity: 0, partIndex: p.partIndex, pedal: true });
+    }
     // 同時刻なら noteOff を先に送り、同じ音の連打を正しく鳴らす。
-    this.events.sort((a, b) => a.time - b.time || Number(a.on) - Number(b.on));
+    this.events.sort((a, b) => a.time - b.time || eventOrder(a) - eventOrder(b));
     this.muted.clear();
-    if (this.synth) this.applyParts();
+    this.engines.clear();
+    this.applyParts();
+  }
+
+  getEngine(partIndex: number): Engine {
+    return this.engines.get(partIndex) ?? "soundfont";
+  }
+
+  /** パートの音源を切り替える。再生中でも切り替えられる。 */
+  setEngine(partIndex: number, engine: Engine): void {
+    const part = this.performance?.parts[partIndex];
+    if (!part || part.isDrum || this.getEngine(partIndex) === engine) return;
+    this.engines.set(partIndex, engine);
+    // 切り替え前の音源で鳴っている音・予約済みの音を消し、ペダルも離す。
+    if (engine === "piano") {
+      if (this.synth && this.ctx) {
+        const after = { time: this.ctx.currentTime + LOOKAHEAD + 0.02 };
+        this.synth.controllerChange(part.channel, CC_SUSTAIN, 0, after);
+        this.synth.controllerChange(part.channel, CC_ALL_SOUND_OFF, 0);
+        this.synth.controllerChange(part.channel, CC_ALL_SOUND_OFF, 0, after);
+      }
+    } else {
+      this.postPiano({ type: "silence", part: partIndex });
+    }
+    // 再生中なら、いまのペダルの状態を新しい音源に伝える。
+    if (this.isPlaying && this.ctx && this.pedalDown.has(partIndex)) {
+      this.sendPedal(partIndex, true, this.ctx.currentTime + LOOKAHEAD + 0.03);
+    }
+  }
+
+  private sendPedal(partIndex: number, down: boolean, time: number): void {
+    const part = this.performance?.parts[partIndex];
+    if (!part || part.isDrum) return;
+    if (down) this.pedalDown.add(partIndex);
+    else this.pedalDown.delete(partIndex);
+    if (this.getEngine(partIndex) === "piano") {
+      this.postPiano({ type: "pedal", down, part: partIndex, time });
+    } else {
+      this.synth?.controllerChange(part.channel, CC_SUSTAIN, down ? 127 : 0, { time });
+    }
   }
 
   /** パートごとの音色と音量をシンセに設定する。 */
   private applyParts(): void {
-    const synth = this.synth;
-    if (!synth || !this.performance) return;
+    if (!this.performance) return;
     for (const part of this.performance.parts) {
       if (part.isDrum) continue;
-      synth.programChange(part.channel, part.program);
-      synth.controllerChange(part.channel, CC_VOLUME, Math.round(Math.min(1, part.volume) * 127));
+      const volume = Math.min(1, part.volume);
+      // MIDI の音量（CC7）は振幅が値の 2 乗に比例するので、物理モデルも同じ曲線にする。
+      this.postPiano({ type: "gain", part: part.index, gain: volume * volume });
+      this.synth?.programChange(part.channel, part.program);
+      this.synth?.controllerChange(part.channel, CC_VOLUME, Math.round(volume * 127));
     }
   }
 
   async play(): Promise<void> {
-    if (!this.ctx || !this.synth || !this.performance || this.isPlaying) return;
+    if (!this.ctx || !this.performance || this.isPlaying) return;
     await this.ctx.resume();
     if (this.pausedAt >= this.performance.totalTime) this.pausedAt = 0;
     this.startSongTime = this.pausedAt;
     this.startCtxTime = this.ctx.currentTime + START_DELAY;
-    this.nextEventIndex = this.events.findIndex((e) => e.on && e.time >= this.startSongTime);
+    this.nextEventIndex = this.events.findIndex((e) => (e.on || e.pedal) && e.time >= this.startSongTime);
     if (this.nextEventIndex < 0) this.nextEventIndex = this.events.length;
+    // 途中から再生する場合は、その位置でのペダルの状態から始める。
+    const pedalAtStart = new Map<number, boolean>();
+    for (const e of this.events.slice(0, this.nextEventIndex)) if (e.pedal) pedalAtStart.set(e.partIndex, e.on);
+    for (const [partIndex, down] of pedalAtStart) if (down) this.sendPedal(partIndex, true, this.startCtxTime);
     this.timer = window.setInterval(() => this.tick(), TICK_MS);
     this.tick();
   }
@@ -147,28 +235,40 @@ export class Player {
     }
     const synth = this.synth;
     const ctx = this.ctx;
+    this.postPiano({ type: "silence" });
+    this.pedalDown.clear();
     if (!synth || !ctx) return;
     synth.stopAll(true);
-    // 既に予約済みのイベントが鳴り残らないよう、予約区間の後にも全消音を送る。
+    // 既に予約済みのイベントが鳴り残らないよう、予約区間の後にもペダルを離して全消音を送る。
     const after = { time: ctx.currentTime + LOOKAHEAD + 0.02 };
-    for (let ch = 0; ch < 16; ch++) synth.controllerChange(ch, CC_ALL_SOUND_OFF, 0, after);
+    for (let ch = 0; ch < 16; ch++) {
+      synth.controllerChange(ch, CC_SUSTAIN, 0, after);
+      synth.controllerChange(ch, CC_ALL_SOUND_OFF, 0, after);
+    }
   }
 
   private tick(): void {
     const ctx = this.ctx;
     const synth = this.synth;
     const perf = this.performance;
-    if (!ctx || !synth || !perf) return;
+    if (!ctx || !perf) return;
 
     const horizon = this.startSongTime + (ctx.currentTime + LOOKAHEAD - this.startCtxTime) * this.rate;
     while (this.nextEventIndex < this.events.length && this.events[this.nextEventIndex].time <= horizon) {
       const e = this.events[this.nextEventIndex++];
       const part = perf.parts[e.partIndex];
       const at = { time: this.startCtxTime + (e.time - this.startSongTime) / this.rate };
-      if (e.on) {
-        if (!this.muted.has(e.partIndex)) synth.noteOn(part.channel, e.key, e.velocity, at);
+      if (e.pedal) {
+        this.sendPedal(e.partIndex, e.on, at.time);
+        continue;
+      }
+      if (e.on && this.muted.has(e.partIndex)) continue;
+      if (!part.isDrum && this.getEngine(e.partIndex) === "piano") {
+        this.postPiano({ type: "note", on: e.on, part: e.partIndex, key: e.key, velocity: e.velocity, time: at.time });
+      } else if (e.on) {
+        synth?.noteOn(part.channel, e.key, e.velocity, at);
       } else {
-        synth.noteOff(part.channel, e.key, at);
+        synth?.noteOff(part.channel, e.key, at);
       }
     }
 

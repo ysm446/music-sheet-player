@@ -1,7 +1,7 @@
 import { OpenSheetMusicDisplay } from "opensheetmusicdisplay";
 import type { ScoreFile } from "./api";
-import { Player } from "./player";
-import { buildPerformance, type Performance, type Step } from "./score";
+import { Player, type Engine } from "./player";
+import { buildPerformance, type Part, type Performance, type Step } from "./score";
 import "./style.css";
 
 function $<T extends HTMLElement>(id: string): T {
@@ -93,7 +93,29 @@ function updateButtons(): void {
   playButton.textContent = player.isPlaying ? "❚❚ 一時停止" : "▶ 再生";
 }
 
-function renderParts(perf: Performance): void {
+// ---- パートごとの音源 ----
+
+const ENGINE_LABELS: Record<Engine, string> = {
+  soundfont: "SoundFont",
+  piano: "ピアノ（物理モデル）",
+};
+
+/** 音源の選択は楽譜のファイル名とパートごとに覚えておく。 */
+function engineKey(scoreName: string, partIndex: number): string {
+  return `engine:${scoreName}:${partIndex}`;
+}
+
+/** General MIDI でピアノ系の音色（プログラム 0〜7）のパートは、選択がなければ物理モデルで鳴らす。 */
+function defaultEngine(part: Part): Engine {
+  return !part.isDrum && part.program < 8 ? "piano" : "soundfont";
+}
+
+function savedEngine(scoreName: string, part: Part): Engine {
+  const saved = localStorage.getItem(engineKey(scoreName, part.index));
+  return saved === "piano" || saved === "soundfont" ? saved : defaultEngine(part);
+}
+
+function renderParts(perf: Performance, scoreName: string): void {
   partsList.replaceChildren(
     ...perf.parts.map((part) => {
       const li = document.createElement("li");
@@ -107,6 +129,21 @@ function renderParts(perf: Performance): void {
       name.textContent = part.isDrum ? `${part.name}（打楽器）` : part.name;
       label.append(checkbox, name);
       li.append(label);
+      if (!part.isDrum) {
+        const select = document.createElement("select");
+        select.title = "このパートを鳴らす音源";
+        for (const engine of Object.keys(ENGINE_LABELS) as Engine[]) {
+          select.add(new Option(ENGINE_LABELS[engine], engine));
+        }
+        select.value = savedEngine(scoreName, part);
+        player.setEngine(part.index, select.value as Engine);
+        select.addEventListener("change", () => {
+          const engine = select.value as Engine;
+          player.setEngine(part.index, engine);
+          localStorage.setItem(engineKey(scoreName, part.index), engine);
+        });
+        li.append(select);
+      }
       return li;
     }),
   );
@@ -126,7 +163,7 @@ async function loadScore(file: ScoreFile): Promise<void> {
   performance = buildPerformance(osmd);
   osmd.cursor.show();
   player.setPerformance(performance);
-  renderParts(performance);
+  renderParts(performance, file.name);
   seekInput.max = String(performance.totalTime);
   seekInput.value = "0";
   setupTempo(performance.initialBpm);
@@ -302,6 +339,7 @@ async function openInitialScore(): Promise<void> {
 
 setZoom(zoom);
 updateButtons();
+void player.init().then(updateButtons, (error) => showMessage(`音声出力を初期化できませんでした。\n${(error as Error).message}`, true));
 void loadDefaultSoundFont();
 void openInitialScore();
 window.setInterval(frame, 30);

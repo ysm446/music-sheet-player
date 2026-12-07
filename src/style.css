@@ -144,6 +144,14 @@ body {
   cursor: pointer;
 }
 
+.parts select {
+  width: 100%;
+  margin: 3px 0 4px;
+  padding: 2px 4px;
+  font: inherit;
+  font-size: 12px;
+}
+
 #score-wrap {
   flex: 1;
   overflow-y: auto;
