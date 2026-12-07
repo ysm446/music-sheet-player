@@ -100,6 +100,7 @@ const ENGINE_LABELS: Record<Engine, string> = {
   cello: "チェロ（物理モデル）",
   contrabass: "コントラバス（物理モデル）",
   harpsichord: "チェンバロ（物理モデル）",
+  flute: "フルート（物理モデル）",
 };
 
 /** 音源の選択は楽譜のファイル名とパートごとに覚えておく。 */
@@ -117,6 +118,7 @@ const ENGINE_RULES: { engine: Engine; sound: string; name: RegExp; programs: num
   { engine: "cello", sound: "strings.cello", name: /cello|violoncell|チェロ/i, programs: [42] },
   { engine: "viola", sound: "strings.viola", name: /viola|bratsche|ヴィオラ|ビオラ/i, programs: [41] },
   { engine: "violin", sound: "strings.violin", name: /violin|violon(?!c)|geige|fiddle|ヴァイオリン|バイオリン/i, programs: [40, 110] },
+  { engine: "flute", sound: "wind.flutes", name: /flute|fl[öo]te|flauto|flûte|piccolo|フルート|ピッコロ/i, programs: [72, 73] },
   { engine: "harpsichord", sound: "keyboard.harpsichord", name: /cembalo|harpsichord|clavecin|clavicembalo|チェンバロ|ハープシコード/i, programs: [6] },
   { engine: "piano", sound: "keyboard.piano", name: /piano|klavier|ピアノ/i, programs: [0, 1, 2, 3, 4, 5, 7] },
 ];
@@ -125,7 +127,7 @@ const ENGINE_RULES: { engine: Engine; sound: string; name: RegExp; programs: num
 const FALLBACK_ENGINE: Engine = "piano";
 
 /**
- * 物理モデルのある楽器（ピアノ、チェンバロ、バイオリン、ビオラ、チェロ、コントラバス）のパートは、選択がなければ物理モデルで鳴らす。
+ * 物理モデルのある楽器（ピアノ、チェンバロ、バイオリン、ビオラ、チェロ、コントラバス、フルート）のパートは、選択がなければ物理モデルで鳴らす。
  * 楽器は、instrument-sound（例: strings.violin）、パート名、MIDI の音色番号の順に見て決める。
  * MuseScore 4 の書き出しでは音色番号がどの楽器もピアノになることがあるので、音色番号は最後に見る。
  * 物理モデルのない楽器（管楽器など）は、音が出なくならないように FALLBACK_ENGINE で鳴らす。
@@ -284,12 +286,37 @@ scoreEl.addEventListener("click", (event) => {
     if (!target || Math.abs(step.time - current) < Math.abs(target.time - current)) target = step;
   }
   if (!target) return;
-  const time = target.time;
-  // 再生中はそこから再生を続ける。止まっているときは、その位置の音を鳴らして確かめられるようにする。
+  moveTo(target.time);
+});
+
+/** 再生位置を移す。再生中はそこから再生を続け、止まっているときは、その位置の音を鳴らす。 */
+function moveTo(time: number): void {
   void player.seek(time).then(() => {
     updateButtons();
     return player.preview(time);
   });
+}
+
+// ---- 左右のキーで前後の音符へ移動 ----
+
+/**
+ * 右キーで次の音符、左キーで前の音符の位置へ移る（どれかのパートで音が鳴り始める位置。休符だけの位置は飛ばす）。
+ * プルダウンやテンポのスライダーを操作しているときは、そちらのキー操作を優先する。
+ */
+window.addEventListener("keydown", (event) => {
+  if (event.key !== "ArrowRight" && event.key !== "ArrowLeft") return;
+  if (event.ctrlKey || event.altKey || event.metaKey || event.shiftKey || !performance) return;
+  const focused = document.activeElement;
+  if (focused instanceof HTMLSelectElement || focused === tempoInput) return;
+  event.preventDefault();
+  // 音が鳴り始める時刻（昇順、重複なし）。
+  const onsets = [...new Set(performance.notes.map((n) => n.time))].sort((a, b) => a - b);
+  const current = player.position;
+  const target =
+    event.key === "ArrowRight"
+      ? onsets.find((t) => t > current + 1e-6)
+      : onsets.filter((t) => t < current - 1e-6).pop();
+  if (target !== undefined) moveTo(target);
 });
 
 // ---- テンポ（BPM） ----

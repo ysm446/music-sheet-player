@@ -1,6 +1,7 @@
 import pianoProcessorUrl from "./piano/processor.ts?worker&url";
 import bowedProcessorUrl from "./bowed/processor.ts?worker&url";
 import harpsichordProcessorUrl from "./harpsichord/processor.ts?worker&url";
+import fluteProcessorUrl from "./flute/processor.ts?worker&url";
 import type { InstrumentMessage } from "./worklet/messages";
 import type { NoteEvent, Performance } from "./score";
 
@@ -12,6 +13,7 @@ const MODELS = {
   cello: { url: bowedProcessorUrl, processor: "cello-processor" },
   contrabass: { url: bowedProcessorUrl, processor: "contrabass-processor" },
   harpsichord: { url: harpsichordProcessorUrl, processor: "harpsichord-processor" },
+  flute: { url: fluteProcessorUrl, processor: "flute-processor" },
 } as const;
 /** パートを鳴らす音源（物理モデルの楽器）。 */
 export type Engine = keyof typeof MODELS;
