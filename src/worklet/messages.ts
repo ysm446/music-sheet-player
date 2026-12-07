@@ -25,6 +25,13 @@ export interface BowedSnapshot {
    * 音の高さによらず、弓の速さにほぼ比例する大きさにそろえてある。
    */
   shape: Float32Array;
+  /** いま鳴っている音の高さ（Hz。ビブラート込み）。 */
+  frequency: number;
+  /**
+   * 倍音ごとの振幅（先頭が基音）。弦から駒に伝わって胴を鳴らす力の成分で、胴の共鳴を通る前の値。
+   * 聞こえる強さは、これに胴の特性（その倍音の周波数での値）を掛けたもの。
+   */
+  harmonics: Float32Array;
   /** 離鍵済み（弓を止めたあとの余韻）か。 */
   released: boolean;
 }

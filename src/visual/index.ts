@@ -12,15 +12,16 @@ import type { View, VisualColors } from "./types";
 
 export type { VisualColors } from "./types";
 
+const BOWED_NOTE = "左の図は弦（左がナット、右が駒）。右の図は倍音の強さ（縦の棒）と胴の響きやすさ（線）";
 const STROBE_NOTE = "ゆっくり動いて見えるように、振動を間引いて表示しています";
 
 /** 音源ごとの描き方と、パネルに出す説明。 */
 const VIEWS: Record<Engine, { create: () => View; note: string }> = {
-  violin: { create: () => new BowedView([["E", 76], ["A", 69], ["D", 62], ["G", 55]]), note: "左がナット、右が駒" },
-  viola: { create: () => new BowedView([["A", 69], ["D", 62], ["G", 55], ["C", 48]]), note: "左がナット、右が駒" },
-  cello: { create: () => new BowedView([["A", 57], ["D", 50], ["G", 43], ["C", 36]]), note: "左がナット、右が駒" },
+  violin: { create: () => new BowedView([["E", 76], ["A", 69], ["D", 62], ["G", 55]], "violin"), note: BOWED_NOTE },
+  viola: { create: () => new BowedView([["A", 69], ["D", 62], ["G", 55], ["C", 48]], "viola"), note: BOWED_NOTE },
+  cello: { create: () => new BowedView([["A", 57], ["D", 50], ["G", 43], ["C", 36]], "cello"), note: BOWED_NOTE },
   // 物理モデルが C1 まで鳴らすので、5 弦の楽器として描く。
-  contrabass: { create: () => new BowedView([["G", 43], ["D", 38], ["A", 33], ["E", 28], ["C", 24]]), note: "左がナット、右が駒" },
+  contrabass: { create: () => new BowedView([["G", 43], ["D", 38], ["A", 33], ["E", 28], ["C", 24]], "contrabass"), note: BOWED_NOTE },
   piano: { create: () => new KeyboardView({ minKey: 21, maxKey: 108 }), note: "上から見た弦。下が鍵盤、奥が駒。丸はハンマーが打った位置" },
   harpsichord: { create: () => new KeyboardView({ minKey: 29, maxKey: 89 }), note: "上から見た弦。下が鍵盤、奥が駒。丸は爪がはじいた位置" },
   flute: { create: () => new FluteView(), note: "左が歌口。管の中の圧力（上が高い、下が低い）と、歌口での息の流れ" },

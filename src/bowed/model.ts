@@ -59,6 +59,9 @@ const STRING_POINTS = 128;
 const VISUAL_SLOW = 1;
 /** 弦が滑り始めた瞬間に、周期の数え方を実際の振動へ寄せる強さ（音程のわずかなずれで見かけの速さが変わらないように）。 */
 const VISUAL_LOCK = 0.1;
+/** 表示用に取り出す倍音の数の上限と、周波数の上限（Hz）。 */
+const HARMONICS_MAX = 40;
+const HARMONICS_TOP = 12000;
 
 const SILENCE = 1e-5;
 const KILL_SECONDS = 0.015;
@@ -269,6 +272,12 @@ class Body {
     this.gainR[i] = gain * Math.sin(angle);
   }
 
+  /** 周波数 freq での応答の大きさ（左右の平均）。 */
+  magnitude(fs: number, freq: number): number {
+    const [reL, imL, reR, imR] = this.response(fs, freq, this.count);
+    return Math.sqrt((reL * reL + imL * imL + reR * reR + imR * imR) / 2);
+  }
+
   /** はじめの count 個の共鳴を合わせた、周波数 freq での応答 [左の実部, 左の虚部, 右の実部, 右の虚部]。 */
   private response(fs: number, freq: number, count: number): [number, number, number, number] {
     const w = (2 * Math.PI * freq) / fs;
@@ -319,6 +328,18 @@ class Body {
     this.x1 = x1;
     this.x2 = x2;
   }
+}
+
+/**
+ * 表示用: 胴の特性（周波数ごとの応答の大きさ）。BowedSnapshot.harmonics に掛けると、聞こえる強さになる。
+ * 音源は出力の 2 倍のサンプリング周波数で計算するので、同じ条件（48 kHz の 2 倍）で求める。
+ */
+export function bodyResponse(instrument: BowedInstrumentName, frequencies: ArrayLike<number>): Float32Array {
+  const fs = 48000 * OVERSAMPLE;
+  const body = new Body(fs, BOWED_INSTRUMENTS[instrument]);
+  const out = new Float32Array(frequencies.length);
+  for (let i = 0; i < out.length; i++) out[i] = body.magnitude(fs, frequencies[i]);
+  return out;
 }
 
 /** 鍵ごとの弦の設定。 */
@@ -497,6 +518,7 @@ export class BowedEngine implements InstrumentEngine {
   private visualPart: number | null = null;
   private snapshots: BowedSnapshot[] = [];
   private returned = new Float32Array(64);
+  private periodBuffer = new Float32Array(64);
 
   constructor(sampleRate: number, instrument: BowedInstrumentName = "violin") {
     this.instrument = BOWED_INSTRUMENTS[instrument];
@@ -667,7 +689,37 @@ export class BowedEngine implements InstrumentEngine {
       shape[j] = y;
     }
     for (let j = 1; j < STRING_POINTS; j++) shape[j] -= (y * j) / (STRING_POINTS - 1);
-    this.snapshots.push({ kind: "bowed", part: v.part, key: v.key, shape, released: v.released });
+
+    // 倍音ごとの振幅。駒に届く波（胴を鳴らす力）の直近の 1 周期を、倍音の周波数ごとに取り出す。
+    const period = nutDelay + this.fs / sp.f0 - sp.nutDelay;
+    const frequency = this.fs / period;
+    const samples = Math.round(period);
+    if (this.periodBuffer.length < samples) this.periodBuffer = new Float32Array(samples);
+    const wave = this.periodBuffer;
+    for (let n = 0; n < samples; n++) wave[n] = bridge[(last - sp.bridgeDelay - n) & mask];
+    const harmonics = new Float32Array(Math.max(1, Math.min(HARMONICS_MAX, Math.floor(HARMONICS_TOP / frequency))));
+    // 胴に伝える前にかけている音色のローパス（2 段）と音量も反映する。
+    const keep = 1 - v.toneCoef;
+    const level = sp.outGain * (this.partGain.get(v.part) ?? 1) * v.accent * (v.kill > 0 ? v.kill : 1);
+    for (let k = 0; k < harmonics.length; k++) {
+      const w = (2 * Math.PI * (k + 1)) / period;
+      const stepRe = Math.cos(w);
+      const stepIm = Math.sin(w);
+      let cr = 1;
+      let ci = 0;
+      let re = 0;
+      let im = 0;
+      for (let n = 0; n < samples; n++) {
+        re += wave[n] * cr;
+        im += wave[n] * ci;
+        const next = cr * stepRe - ci * stepIm;
+        ci = cr * stepIm + ci * stepRe;
+        cr = next;
+      }
+      const tone = (v.toneCoef * v.toneCoef) / (1 - 2 * keep * Math.cos(w) + keep * keep);
+      harmonics[k] = ((2 * Math.sqrt(re * re + im * im)) / samples) * tone * level;
+    }
+    this.snapshots.push({ kind: "bowed", part: v.part, key: v.key, shape, frequency, harmonics, released: v.released });
   }
 
   private random(v: Voice): number {
