@@ -41,6 +41,8 @@ interface TimedEvent {
   partIndex: number;
   pedal?: boolean;
   slurFrom?: number;
+  /** 発音のイベント: その音を弾くひと弓の長さ（曲の時間、秒）。 */
+  stroke?: number;
   bowedOnly?: boolean;
 }
 
@@ -148,8 +150,23 @@ export class Player {
     this.stop();
     this.performance = performance;
     this.events = [];
+    // ひと弓の終わりの時刻。スラーでつながる音は、最後の音の終わりまでをひと弓とする。
+    const slurred = new Map<string, Performance["notes"][number]>();
     for (const n of performance.notes) {
-      this.events.push({ time: n.time, on: true, key: n.key, velocity: n.velocity, partIndex: n.partIndex, slurFrom: n.slurFrom });
+      if (n.slurFrom !== undefined) slurred.set(`${n.partIndex}:${n.time}:${n.slurFrom}`, n);
+    }
+    const strokeEnd = (n: Performance["notes"][number]): number => {
+      let last = n;
+      while (last.slurUntil !== undefined) {
+        const next = slurred.get(`${last.partIndex}:${last.slurUntil}:${last.key}`);
+        if (!next || next === last) break;
+        last = next;
+      }
+      return last.time + last.duration * LEGATO;
+    };
+    for (const n of performance.notes) {
+      const stroke = strokeEnd(n) - n.time;
+      this.events.push({ time: n.time, on: true, key: n.key, velocity: n.velocity, partIndex: n.partIndex, slurFrom: n.slurFrom, stroke });
       const off = { on: false, key: n.key, velocity: 0, partIndex: n.partIndex };
       this.events.push({ ...off, time: n.time + n.duration * LEGATO, bowedOnly: n.slurUntil === undefined ? undefined : false });
       if (n.slurUntil !== undefined) this.events.push({ ...off, time: n.slurUntil, bowedOnly: true });
@@ -292,11 +309,11 @@ export class Player {
   }
 
   /** パートの音源に、発音（on）または消音を送る。time は AudioContext の時刻。 */
-  private sendNote(partIndex: number, key: number, velocity: number, on: boolean, time: number, slurFrom?: number): void {
+  private sendNote(partIndex: number, key: number, velocity: number, on: boolean, time: number, slurFrom?: number, duration?: number): void {
     const part = this.performance?.parts[partIndex];
     // 打楽器の物理モデルはまだないので、鳴らさない。
     if (!part || part.isDrum) return;
-    this.post(this.getEngine(partIndex), { type: "note", on, part: partIndex, key, velocity, time, slurFrom });
+    this.post(this.getEngine(partIndex), { type: "note", on, part: partIndex, key, velocity, time, slurFrom, duration });
   }
 
   /** テンポ倍率（1 = 楽譜どおり）。再生中でも途切れずに切り替える。 */
@@ -365,7 +382,7 @@ export class Player {
       }
       if (e.on && this.isSilent(e.partIndex)) continue;
       if (e.bowedOnly !== undefined && e.bowedOnly !== (MODELS[this.getEngine(e.partIndex)].url === bowedProcessorUrl)) continue;
-      this.sendNote(e.partIndex, e.key, e.velocity, e.on, time, e.slurFrom);
+      this.sendNote(e.partIndex, e.key, e.velocity, e.on, time, e.slurFrom, e.stroke === undefined ? undefined : e.stroke / this.rate);
     }
 
     if (this.position >= perf.totalTime + 0.5) {

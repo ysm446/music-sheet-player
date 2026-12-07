@@ -45,6 +45,41 @@ const LIFT_DELAY = 0.07;
 
 /** ビブラートが始まってから、深さが最大になるまでの時間（秒）。 */
 const VIBRATO_RAMP = 0.35;
+/**
+ * ひと弓の中での弓の速さの変化。弾き始めは少し抑え、途中でふくらませ、終わりに向けて抜く。
+ * 圧力も弓の速さに比例させて動かす（比を保たないと、振動が不安定になったり音程が下がったりする）。
+ * 音色のローパスも連動させ、ふくらんだところで明るくする。
+ * ひと弓の長さが SHAPE_MIN 秒より短い音や、長さが分からない音には付けない。SHAPE_FULL 秒以上で最大になる。
+ * 弓の速さは、弾き始めが 1 − 0.4 × SHAPE_DEPTH 倍、山が 1 + SHAPE_DEPTH 倍、終わりが 1 − 1.2 × SHAPE_DEPTH 倍。
+ * 山は、ひと弓の SHAPE_PEAK の位置（SHAPE_PEAK_MIN〜SHAPE_PEAK_MAX 秒の範囲に収める）。
+ */
+const SHAPE_DEPTH = 0.1;
+const SHAPE_MIN = 0.3;
+const SHAPE_FULL = 1;
+const SHAPE_PEAK = 0.4;
+const SHAPE_PEAK_MIN = 0.25;
+const SHAPE_PEAK_MAX = 1.2;
+/** 音色のローパスの遮断周波数を、弓の速さの変化の何乗に連動させるか。 */
+const SHAPE_TONE = 1.5;
+/**
+ * 手の揺らぎ。ゆっくりした 2 つの波（周期は音ごとに少し変える）を重ねたもので、
+ * 弓の速さ、圧力（弓の速さに対する比）、ビブラートの深さと速さを、それぞれ別の位相で揺らす。値は揺れの最大の割合。
+ */
+const DRIFT_BOW = 0.04;
+const DRIFT_FORCE = 0.06;
+const DRIFT_VIBRATO_DEPTH = 0.15;
+const DRIFT_VIBRATO_RATE = 0.04;
+
+/** ひと弓の中の位置 t（秒）での、弓の速さの倍率。duration はひと弓の長さ（秒。0 は不明）。 */
+export function strokeShape(t: number, duration: number): number {
+  if (!(duration >= SHAPE_MIN)) return 1;
+  const depth = SHAPE_DEPTH * Math.min(1, (duration - SHAPE_MIN) / (SHAPE_FULL - SHAPE_MIN));
+  const peak = Math.min(SHAPE_PEAK_MAX, Math.max(SHAPE_PEAK_MIN, SHAPE_PEAK * duration));
+  if (t < peak) return 1 - 0.4 * depth + 1.4 * depth * (0.5 - 0.5 * Math.cos((Math.PI * t) / peak));
+  const x = Math.min(1, (t - peak) / (duration - peak));
+  return 1 + depth - 2.2 * depth * (0.5 - 0.5 * Math.cos(Math.PI * x));
+}
+
 /** 弓の速さに混ぜる揺らぎ（弓の毛のざらつき）。 */
 const BOW_NOISE = 0.04;
 
@@ -88,6 +123,8 @@ export interface BowedInstrument {
   vibratoRate: number;
   vibratoDepth: number;
   vibratoDelay: number;
+  /** 最低弦の開放の音高。これ以下の音は指で押さえないので、ビブラートをかけない。 */
+  lowestOpen: number;
   /** 音域ごとの音量バランスの補正（出力を測って調整した値）。 */
   outGain: Points;
 }
@@ -101,6 +138,7 @@ export const BOWED_INSTRUMENTS = {
     vibratoRate: 5.7,
     vibratoDepth: 0.008,
     vibratoDelay: 0.2,
+    lowestOpen: 55,
     outGain: [[55, 1.5], [60, 1], [84, 1], [100, 0.8]],
   },
   viola: {
@@ -111,6 +149,7 @@ export const BOWED_INSTRUMENTS = {
     vibratoRate: 5.4,
     vibratoDepth: 0.0055,
     vibratoDelay: 0.22,
+    lowestOpen: 48,
     outGain: [[48, 1.6], [54, 1.3], [57, 1], [96, 1]],
   },
   cello: {
@@ -121,6 +160,7 @@ export const BOWED_INSTRUMENTS = {
     vibratoRate: 5.0,
     vibratoDepth: 0.005,
     vibratoDelay: 0.25,
+    lowestOpen: 36,
     outGain: [[36, 2.2], [45, 1.6], [51, 1], [84, 1]],
   },
   contrabass: {
@@ -131,6 +171,8 @@ export const BOWED_INSTRUMENTS = {
     vibratoRate: 4.6,
     vibratoDepth: 0.0035,
     vibratoDelay: 0.3,
+    // 4 弦の楽器の最低弦（E1）。5 弦の C1 までの音も開放として扱う。
+    lowestOpen: 28,
     outGain: [[24, 2.8], [34, 2.2], [42, 1.7], [50, 1.1], [56, 1], [72, 1]],
   },
 } as const satisfies Record<string, BowedInstrument>;
@@ -457,6 +499,18 @@ class Voice {
   elapsed = 0;
   vibratoPhase = 0;
   vibratoRate = 0;
+  /** ビブラートの深さの、この音での倍率（0 でかけない）。 */
+  vibratoScale = 1;
+  /** ひと弓の始まりからのサンプル数と、ひと弓の長さ（サンプル。0 は不明）。 */
+  strokeAge = 0;
+  stroke = 0;
+  /** ひと弓の変化と揺らぎを掛ける前の、弓の速さ、圧力、音色のローパスの遮断周波数。 */
+  baseVel = 0;
+  baseForce = 0;
+  baseCutoff = 0;
+  /** 手の揺らぎ: 2 つの波の速さ（rad/サンプル）と、揺らす対象ごとの位相。 */
+  driftStep = [0, 0];
+  driftPhase = new Float64Array(8);
   noise = 0;
   seed = 1;
   quiet = 0;
@@ -548,7 +602,7 @@ export class BowedEngine implements InstrumentEngine {
   /** 擦弦楽器にペダルはない。 */
   setPedal(): void {}
 
-  noteOn(part: number, key: number, velocity: number, slurFrom?: number): void {
+  noteOn(part: number, key: number, velocity: number, slurFrom?: number, duration?: number): void {
     const sp = this.params.get(key);
     if (!sp) return;
     if (velocity <= 0) {
@@ -579,6 +633,18 @@ export class BowedEngine implements InstrumentEngine {
     voice.quiet = 0;
     voice.lift = 0;
     voice.elapsed = previous?.elapsed ?? 0;
+    // スラーの途中の音は、同じひと弓の続きとして扱う（ひと弓の中の位置と、手の揺らぎを引き継ぐ）。
+    if (previous) {
+      voice.strokeAge = previous.strokeAge;
+      voice.stroke = previous.stroke;
+      voice.driftStep = [...previous.driftStep];
+      voice.driftPhase.set(previous.driftPhase);
+    } else {
+      voice.strokeAge = 0;
+      voice.stroke = duration !== undefined && duration > 0 ? duration * this.fs : 0;
+      voice.driftStep = [0.6 + 0.4 * this.random(voice), 1.7 + 0.9 * this.random(voice)].map((hz) => (2 * Math.PI * hz) / this.fs);
+      for (let i = 0; i < voice.driftPhase.length; i++) voice.driftPhase[i] = 2 * Math.PI * this.random(voice);
+    }
     if (previous) {
       voice.bowVel = previous.bowVel;
       voice.force = previous.force;
@@ -586,8 +652,10 @@ export class BowedEngine implements InstrumentEngine {
       if (key !== slurFrom) voice.accent = 0;
     }
     voice.age = this.clock++;
-    voice.bowVelTarget = bowVelocity(velocity);
-    voice.forceTarget = bowForce(velocity, key);
+    voice.baseVel = bowVelocity(velocity);
+    voice.baseForce = bowForce(velocity, key);
+    voice.bowVelTarget = voice.baseVel;
+    voice.forceTarget = voice.baseForce;
     // 弱い音ほど、弓をゆっくり動かし始める。
     let attack = interp(velocity, [[20, 0.07], [127, 0.025]]) * interp(key, ATTACK_BY_KEY);
     if (this.violinSide) {
@@ -601,7 +669,11 @@ export class BowedEngine implements InstrumentEngine {
       attack *= 1 + 0.12 * player + 0.06 * stroke;
       cutoff *= 1 + 0.06 * player + 0.025 * stroke;
     }
+    voice.baseCutoff = cutoff;
     voice.toneCoef = 1 - Math.exp((-2 * Math.PI * cutoff) / this.fs);
+    // ビブラートは、強い音ほど少し深くし、音ごとにも少し変える。最低弦の開放にはかけない。
+    const loudness = Math.min(127, Math.max(1, velocity)) / 127;
+    voice.vibratoScale = key <= this.instrument.lowestOpen ? 0 : (0.7 + 0.4 * loudness) * (0.9 + 0.2 * this.random(voice));
     voice.attackCoef = 1 - Math.exp(-1 / (attack * this.fs));
     // ビブラートの速さと始まりの位相は、音ごとに少し変える。
     voice.vibratoRate = previous?.vibratoRate ?? this.instrument.vibratoRate * (0.94 + 0.12 * this.random(voice));
@@ -808,9 +880,22 @@ export class BowedEngine implements InstrumentEngine {
     const b0 = sp.lossB0;
     const p = sp.lossP;
     const fs = this.fs;
-    const vibratoStep = (2 * Math.PI * v.vibratoRate) / fs;
+    // ひと弓の中の変化と手の揺らぎ。1 ブロック（約 3 ミリ秒）ごとに決める。
+    const drift = (target: number): number =>
+      0.6 * Math.sin(v.driftStep[0] * v.strokeAge + v.driftPhase[2 * target]) +
+      0.4 * Math.sin(v.driftStep[1] * v.strokeAge + v.driftPhase[2 * target + 1]);
+    const shape = strokeShape(v.strokeAge / fs, v.stroke / fs) * (1 + DRIFT_BOW * drift(0));
+    if (!v.released) {
+      v.bowVelTarget = v.baseVel * shape;
+      // 圧力は弓の速さに比例する部分だけを動かす。
+      v.forceTarget = (v.baseForce - BOW_FORCE_OFFSET) * shape * (1 + DRIFT_FORCE * drift(1)) + BOW_FORCE_OFFSET;
+      v.toneCoef = 1 - Math.exp((-2 * Math.PI * v.baseCutoff * shape ** SHAPE_TONE) / fs);
+    }
+    v.strokeAge += count;
+    const vibratoStep = ((2 * Math.PI * v.vibratoRate) / fs) * (1 + DRIFT_VIBRATO_RATE * drift(3));
     const vibratoStart = this.instrument.vibratoDelay * fs;
-    const vibratoDepth = this.instrument.vibratoDepth;
+    // ビブラートは、弓がふくらむところで少し深くなる。
+    const vibratoDepth = this.instrument.vibratoDepth * v.vibratoScale * shape * (1 + DRIFT_VIBRATO_DEPTH * drift(2));
     const vibratoRamp = VIBRATO_RAMP * fs;
     const killStep = v.kill > 0 ? 1 / (KILL_SECONDS * fs) : 0;
     const gain = sp.outGain * (this.partGain.get(v.part) ?? 1);

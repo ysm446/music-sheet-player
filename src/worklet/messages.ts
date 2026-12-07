@@ -1,6 +1,6 @@
 /** メインスレッドから物理モデル音源の AudioWorklet に送るメッセージ。time は AudioContext の時刻（秒）。 */
 export type InstrumentMessage =
-  | { type: "note"; on: boolean; part: number; key: number; velocity: number; time: number; slurFrom?: number }
+  | { type: "note"; on: boolean; part: number; key: number; velocity: number; time: number; slurFrom?: number; duration?: number }
   /** ダンパーペダルを踏む／離す。ペダルのない楽器は無視する。 */
   | { type: "pedal"; down: boolean; part: number; time: number }
   | { type: "gain"; part: number; gain: number }
@@ -72,7 +72,11 @@ export type InstrumentOutput = { type: "visual"; snapshots: VisualSnapshot[] };
 
 /** 物理モデル音源の DSP 本体が満たすインターフェース。Web Audio に依存しない。 */
 export interface InstrumentEngine {
-  noteOn(part: number, key: number, velocity: number, slurFrom?: number): void;
+  /**
+   * duration は、その音を弾くひと弓の長さ（秒。スラーなら、スラーの終わりまで）。分からなければ省く。
+   * 擦弦楽器が、ひと弓の中の弓の速さと圧力の変化に使う。ほかの楽器は使わない。
+   */
+  noteOn(part: number, key: number, velocity: number, slurFrom?: number, duration?: number): void;
   noteOff(part: number, key: number): void;
   setPedal(part: number, down: boolean): void;
   setPartGain(part: number, gain: number): void;
