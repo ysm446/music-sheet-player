@@ -118,6 +118,13 @@ input[type="range"]:disabled {
   padding: 3px 8px;
 }
 
+/* アイコンだけのボタン */
+.toolbar button.icon {
+  display: inline-flex;
+  align-items: center;
+  padding: 5px 6px;
+}
+
 .zoom {
   display: flex;
   align-items: center;

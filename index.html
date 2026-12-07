@@ -15,7 +15,12 @@
         <input id="tempo" type="range" min="30" max="240" step="1" value="120" disabled />
         <span id="tempo-value">♩ = — BPM</span>
       </label>
-      <button id="tempo-reset" type="button" class="small" title="楽譜どおりのテンポに戻す" disabled>楽譜どおり</button>
+      <button id="tempo-reset" type="button" class="small icon" title="楽譜どおりのテンポに戻す" aria-label="楽譜どおりのテンポに戻す" disabled>
+        <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8" />
+          <path d="M3 3v5h5" />
+        </svg>
+      </button>
       <span class="sep"></span>
       <span class="zoom">
         表示
