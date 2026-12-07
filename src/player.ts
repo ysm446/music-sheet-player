@@ -39,6 +39,8 @@ interface TimedEvent {
   velocity: number;
   partIndex: number;
   pedal?: boolean;
+  slurFrom?: number;
+  bowedOnly?: boolean;
 }
 
 /** 同時刻のイベントを送る順番: 消音 → ペダル → 発音。 */
@@ -121,8 +123,10 @@ export class Player {
     this.performance = performance;
     this.events = [];
     for (const n of performance.notes) {
-      this.events.push({ time: n.time, on: true, key: n.key, velocity: n.velocity, partIndex: n.partIndex });
-      this.events.push({ time: n.time + n.duration * LEGATO, on: false, key: n.key, velocity: 0, partIndex: n.partIndex });
+      this.events.push({ time: n.time, on: true, key: n.key, velocity: n.velocity, partIndex: n.partIndex, slurFrom: n.slurFrom });
+      const off = { on: false, key: n.key, velocity: 0, partIndex: n.partIndex };
+      this.events.push({ ...off, time: n.time + n.duration * LEGATO, bowedOnly: n.slurUntil === undefined ? undefined : false });
+      if (n.slurUntil !== undefined) this.events.push({ ...off, time: n.slurUntil, bowedOnly: true });
     }
     for (const p of performance.pedals) {
       this.events.push({ time: p.time, on: p.down, key: 0, velocity: 0, partIndex: p.partIndex, pedal: true });
@@ -245,11 +249,11 @@ export class Player {
   }
 
   /** パートの音源に、発音（on）または消音を送る。time は AudioContext の時刻。 */
-  private sendNote(partIndex: number, key: number, velocity: number, on: boolean, time: number): void {
+  private sendNote(partIndex: number, key: number, velocity: number, on: boolean, time: number, slurFrom?: number): void {
     const part = this.performance?.parts[partIndex];
     // 打楽器の物理モデルはまだないので、鳴らさない。
     if (!part || part.isDrum) return;
-    this.post(this.getEngine(partIndex), { type: "note", on, part: partIndex, key, velocity, time });
+    this.post(this.getEngine(partIndex), { type: "note", on, part: partIndex, key, velocity, time, slurFrom });
   }
 
   /** テンポ倍率（1 = 楽譜どおり）。再生中でも途切れずに切り替える。 */
@@ -292,7 +296,8 @@ export class Player {
         continue;
       }
       if (e.on && this.muted.has(e.partIndex)) continue;
-      this.sendNote(e.partIndex, e.key, e.velocity, e.on, time);
+      if (e.bowedOnly !== undefined && e.bowedOnly !== (MODELS[this.getEngine(e.partIndex)].url === bowedProcessorUrl)) continue;
+      this.sendNote(e.partIndex, e.key, e.velocity, e.on, time, e.slurFrom);
     }
 
     if (this.position >= perf.totalTime + 0.5) {

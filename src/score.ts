@@ -13,6 +13,9 @@ export interface NoteEvent {
   key: number;
   velocity: number;
   partIndex: number;
+  /** 同じ声部のスラーでつながる前の音高と、次の音への受け渡し時刻。 */
+  slurFrom?: number;
+  slurUntil?: number;
 }
 
 /** 楽譜上の 1 パート（楽器）。 */
@@ -83,6 +86,9 @@ export function buildPerformance(osmd: OpenSheetMusicDisplay): Performance {
 
   const notes: NoteEvent[] = [];
   const steps: Step[] = [];
+  const slurs = new Map<Note["ParentVoiceEntry"]["ParentVoice"], {
+    previous: NoteEvent; nextSource: number; endSource: number;
+  }>();
 
   osmd.cursor.reset();
   const it = osmd.cursor.Iterator;
@@ -106,6 +112,7 @@ export function buildPerformance(osmd: OpenSheetMusicDisplay): Performance {
     const source = it.CurrentSourceTimestamp.RealValue;
     if (prevStep) pedals.advance(prevStep.source, elapsed, prevStep.seconds, prevStep.secondsPerWhole, prevStep.continuous);
     const continuous = !!prevStep && Math.abs(source - (prevStep.source + elapsed)) < 1e-6;
+    if (!continuous) slurs.clear();
     prevStep = { source, seconds, secondsPerWhole, continuous };
 
     steps.push({ time: seconds, enrolledTime: timestamp, sourceTime: source, bpm });
@@ -116,6 +123,9 @@ export function buildPerformance(osmd: OpenSheetMusicDisplay): Performance {
       const partIndex = partIndexOf.get(instrument);
       if (partIndex === undefined || !instrument.Audible) continue;
       const part = parts[partIndex];
+      const voice = voiceEntry.ParentVoice;
+      const single = voiceEntry.Notes.length === 1;
+      if (!single) slurs.delete(voice);
 
       for (const note of voiceEntry.Notes) {
         if (note.isRest() || note.IsCueNote || !note.Pitch) continue;
@@ -135,7 +145,25 @@ export function buildPerformance(osmd: OpenSheetMusicDisplay): Performance {
         // 強弱は楽譜上の位置で決める（反復で戻っても同じ箇所は同じ強さ）
         const sourceTime = voiceEntry.ParentSourceStaffEntry.AbsoluteTimestamp.RealValue;
         const velocity = dynamics.velocityAt(partIndex, sourceTime);
-        notes.push({ time: seconds, duration, key, velocity, partIndex });
+        const event: NoteEvent = { time: seconds, duration, key, velocity, partIndex };
+        notes.push(event);
+        if (single) {
+          const span = slurs.get(voice);
+          let endSource = -Infinity;
+          if (span && Math.abs(span.nextSource - sourceTime) < 1e-6 && sourceTime <= span.endSource + 1e-6) {
+            event.slurFrom = span.previous.key;
+            span.previous.slurUntil = seconds;
+            endSource = span.endSource;
+          }
+          for (const slur of note.NoteSlurs) {
+            if (slur.StartNote === note && slur.EndNote?.ParentVoiceEntry.ParentVoice === voice) {
+              endSource = Math.max(endSource, slur.EndNote.getAbsoluteTimestamp().RealValue);
+            }
+          }
+          if (sourceTime + length <= endSource + 1e-6) {
+            slurs.set(voice, { previous: event, nextSource: sourceTime + length, endSource });
+          } else slurs.delete(voice);
+        }
         totalTime = Math.max(totalTime, seconds + duration);
       }
     }

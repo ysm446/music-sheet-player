@@ -401,7 +401,7 @@ export class BowedEngine implements InstrumentEngine {
   /** 擦弦楽器にペダルはない。 */
   setPedal(): void {}
 
-  noteOn(part: number, key: number, velocity: number): void {
+  noteOn(part: number, key: number, velocity: number, slurFrom?: number): void {
     const sp = this.params.get(key);
     if (!sp) return;
     if (velocity <= 0) {
@@ -410,9 +410,13 @@ export class BowedEngine implements InstrumentEngine {
     }
     // 鳴っている弦を弾き直す場合（同じ音の連打）は、弦の振動を残したまま弓を動かし直し、
     // 音量を短い間だけ下げて、音の区切りを付ける。
+    // 同じフレームで離した直前の音からだけ弓を引き継ぐ。途中再生なら通常の弾き始めになる。
+    const previous = slurFrom === undefined ? undefined : this.voices.find((v) =>
+      v.active && v.kill === 0 && v.part === part && v.key === slurFrom &&
+      v.released && v.lift === Math.round(LIFT_DELAY * this.fs));
     let voice = this.voices.find((v) => v.active && v.kill === 0 && v.part === part && v.key === key);
     if (voice) {
-      voice.accentHold = Math.round(REBOW_HOLD * this.fs);
+      voice.accentHold = previous ? 0 : Math.round(REBOW_HOLD * this.fs);
     } else {
       voice = this.allocate();
       voice.reset();
@@ -427,7 +431,13 @@ export class BowedEngine implements InstrumentEngine {
     voice.kill = 0;
     voice.quiet = 0;
     voice.lift = 0;
-    voice.elapsed = 0;
+    voice.elapsed = previous?.elapsed ?? 0;
+    if (previous) {
+      voice.bowVel = previous.bowVel;
+      voice.force = previous.force;
+      // 音高が変わると次の弦はまだ振動していない。前の音が減衰する間に新しい音を短く立ち上げる。
+      if (key !== slurFrom) voice.accent = 0;
+    }
     voice.age = this.clock++;
     voice.bowVelTarget = bowVelocity(velocity);
     voice.forceTarget = bowForce(velocity, key);
@@ -435,8 +445,8 @@ export class BowedEngine implements InstrumentEngine {
     const attack = interp(velocity, [[20, 0.07], [127, 0.025]]) * interp(key, ATTACK_BY_KEY);
     voice.attackCoef = 1 - Math.exp(-1 / (attack * this.fs));
     // ビブラートの速さと始まりの位相は、音ごとに少し変える。
-    voice.vibratoRate = this.instrument.vibratoRate * (0.94 + 0.12 * this.random(voice));
-    voice.vibratoPhase = 0;
+    voice.vibratoRate = previous?.vibratoRate ?? this.instrument.vibratoRate * (0.94 + 0.12 * this.random(voice));
+    voice.vibratoPhase = previous?.vibratoPhase ?? 0;
   }
 
   noteOff(part: number, key: number): void {
@@ -445,6 +455,8 @@ export class BowedEngine implements InstrumentEngine {
         v.released = true;
         // 弓を止め、少ししてから弦から離す。
         v.bowVelTarget = 0;
+        // 弓を止めるときは圧力も一緒に抜く。減速した弓を強く押し付けると音の末尾で弦が不規則に滑る。
+        v.forceTarget = 0;
         v.lift = Math.round(LIFT_DELAY * this.fs);
       }
     }
@@ -560,8 +572,8 @@ export class BowedEngine implements InstrumentEngine {
     for (let i = 0; i < count; i++) {
       // 弓の速さと圧力を目標に近づける。
       bowVel += (v.bowVelTarget - bowVel) * (v.released ? this.releaseCoef : v.attackCoef);
-      force += (v.forceTarget - force) * this.forceCoef;
-      if (v.lift > 0 && --v.lift === 0) v.forceTarget = 0;
+      force += (v.forceTarget - force) * (v.lift > 0 ? this.releaseCoef : this.forceCoef);
+      if (v.lift > 0) v.lift--;
 
       // ビブラート: 指を揺らして弦長（ナット側の遅延）を変える。
       let nutDelay = sp.nutDelay;

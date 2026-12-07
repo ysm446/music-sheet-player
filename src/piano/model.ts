@@ -41,9 +41,9 @@ const BLOCK = 128;
 const SILENCE = 2e-5;
 const KILL_SECONDS = 0.015;
 
-const OUTPUT_GAIN = 0.011;
+const OUTPUT_GAIN = 0.0098;
 const DRY_GAIN = 0.75;
-const WET_GAIN = 0.05;
+const WET_GAIN = 0.09;
 const KNOCK_GAIN = 0.05;
 
 /** ペダルで共鳴する弦の範囲。弾いた音の倍音と重なりやすい低〜中音域に置く。 */
@@ -471,6 +471,9 @@ const SOUNDBOARD_T60 = 0.3;
 const SOUNDBOARD_DAMPING = 0.3;
 
 class Soundboard {
+  // 駒から響板に渡す高域を緩やかに落とし、打鍵の輪郭は弦の直接音に残す。
+  private readonly inputAlpha: number;
+  private inputState = 0;
   private lines: Float32Array[] = [];
   private lengths: number[] = [];
   private gains: number[] = [];
@@ -479,6 +482,7 @@ class Soundboard {
   private taps = new Float64Array(SOUNDBOARD_LINES);
 
   constructor(fs: number) {
+    this.inputAlpha = 1 - Math.exp((-2 * Math.PI * 1800) / fs);
     for (const base of SOUNDBOARD_DELAYS) {
       const length = Math.max(2, Math.round((base * fs) / 48000)) | 1;
       this.lengths.push(length);
@@ -490,7 +494,8 @@ class Soundboard {
   process(input: Float32Array, outL: Float32Array, outR: Float32Array, count: number): void {
     const { lines, lengths, gains, pos, lowpass, taps } = this;
     for (let i = 0; i < count; i++) {
-      const x = input[i];
+      this.inputState += this.inputAlpha * (input[i] - this.inputState);
+      const x = this.inputState;
       let sum = 0;
       let l = 0;
       let r = 0;

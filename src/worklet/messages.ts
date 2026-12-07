@@ -1,6 +1,6 @@
 /** メインスレッドから物理モデル音源の AudioWorklet に送るメッセージ。time は AudioContext の時刻（秒）。 */
 export type InstrumentMessage =
-  | { type: "note"; on: boolean; part: number; key: number; velocity: number; time: number }
+  | { type: "note"; on: boolean; part: number; key: number; velocity: number; time: number; slurFrom?: number }
   /** ダンパーペダルを踏む／離す。ペダルのない楽器は無視する。 */
   | { type: "pedal"; down: boolean; part: number; time: number }
   | { type: "gain"; part: number; gain: number }
@@ -9,7 +9,7 @@ export type InstrumentMessage =
 
 /** 物理モデル音源の DSP 本体が満たすインターフェース。Web Audio に依存しない。 */
 export interface InstrumentEngine {
-  noteOn(part: number, key: number, velocity: number): void;
+  noteOn(part: number, key: number, velocity: number, slurFrom?: number): void;
   noteOff(part: number, key: number): void;
   setPedal(part: number, down: boolean): void;
   setPartGain(part: number, gain: number): void;
