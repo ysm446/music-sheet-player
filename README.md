@@ -32,6 +32,7 @@ npx electron . path/to/score.mscz   # 楽譜を指定して起動
 - 「表示 − / ＋」（Ctrl+- / Ctrl+= / Ctrl+0）で楽譜の表示倍率を変えられる。
 - 左のパート一覧のチェックを外すとミュートできる。
 - `samples/test/` に動作確認用の楽譜があります。
+- `samples/vivaldi_summer_third_movement/` に、ヴィヴァルディ「夏」第 3 楽章の楽譜（バイオリンとピアノ版、合奏版）があります。
 
 ## 環境変数
 

@@ -273,6 +273,19 @@ const BOW_FORCE_BY_KEY: Points = [[43, 0.75], [48, 1.4], [55, 1.5], [64, 1], [76
 /** 弓を動かし始める時間の、音域による倍率。低い音はゆっくり動かし始めた方が早く安定する。 */
 const ATTACK_BY_KEY: Points = [[43, 1.4], [55, 1]];
 const BOW_FORCE_OFFSET = 0.03;
+/**
+ * 弓を返して弾き直すとき（同じ音の連打）の、弓の圧力と、弓を動かし始める時間の倍率。
+ * 弦が鳴ったまま向きを変えるので、返す間だけ圧力を弱め、すばやく返した方が、次の音が早く安定する
+ * （16 分音符の連打で、音の区切りの深さと、各音の音程・安定を測って決めた）。
+ */
+const REBOW_FORCE = 0.5;
+const REBOW_ATTACK = 0.35;
+/**
+ * 弓を返してから、圧力を本来の強さに戻すまでの時間（秒）。
+ * 戻しても、1 周期に 2 回滑る弱い振動のまま続いて、長い音が小さくなることがある（平均 1 dB、最大 6 dB ほど）。
+ * 戻したあとに強く押さえると音量はそろうが、その間の音が荒れるので、そうしていない。
+ */
+const REBOW_SETTLE = 0.06;
 
 class Voice {
   active = false;
@@ -294,6 +307,11 @@ class Voice {
   stuck = true;
   bowVel = 0;
   bowVelTarget = 0;
+  /** 弓を動かす向き（1 = 下げ弓、-1 = 上げ弓）。同じ音を弾き直すたびに返す。 */
+  direction = 1;
+  /** 弓を返したあと、圧力を本来の強さ（fullForce）に戻すまでの残りサンプル数。 */
+  restore = 0;
+  fullForce = 0;
   force = 0;
   forceTarget = 0;
   attackCoef = 0;
@@ -313,6 +331,7 @@ class Voice {
   }
 
   reset(): void {
+    this.direction = 1;
     this.nut.fill(0);
     this.bridge.fill(0);
     this.write = 0;
@@ -383,9 +402,13 @@ export class BowedEngine implements InstrumentEngine {
       this.noteOff(part, key);
       return;
     }
-    // 鳴っている弦を弾き直す場合は、弦の振動を残したまま弓を動かし直す。
+    // 鳴っている弦を弾き直す場合（同じ音の連打）は、弓を返す。弦の振動の向きが入れ替わるので、
+    // いったん音が弱まってから鳴り直し、音の区切りが聞こえる。
     let voice = this.voices.find((v) => v.active && v.kill === 0 && v.part === part && v.key === key);
-    if (!voice) {
+    const rebow = voice !== undefined;
+    if (voice) {
+      voice.direction = -voice.direction;
+    } else {
       voice = this.allocate();
       voice.reset();
       voice.active = true;
@@ -401,10 +424,12 @@ export class BowedEngine implements InstrumentEngine {
     voice.lift = 0;
     voice.elapsed = 0;
     voice.age = this.clock++;
-    voice.bowVelTarget = bowVelocity(velocity);
-    voice.forceTarget = bowForce(velocity, key);
+    voice.bowVelTarget = voice.direction * bowVelocity(velocity);
+    voice.fullForce = bowForce(velocity, key);
+    voice.forceTarget = voice.fullForce * (rebow ? REBOW_FORCE : 1);
+    voice.restore = rebow ? Math.round(REBOW_SETTLE * this.fs) : 0;
     // 弱い音ほど、弓をゆっくり動かし始める。
-    const attack = interp(velocity, [[20, 0.07], [127, 0.025]]) * interp(key, ATTACK_BY_KEY);
+    const attack = interp(velocity, [[20, 0.07], [127, 0.025]]) * interp(key, ATTACK_BY_KEY) * (rebow ? REBOW_ATTACK : 1);
     voice.attackCoef = 1 - Math.exp(-1 / (attack * this.fs));
     // ビブラートの速さと始まりの位相は、音ごとに少し変える。
     voice.vibratoRate = this.instrument.vibratoRate * (0.94 + 0.12 * this.random(voice));
@@ -530,7 +555,11 @@ export class BowedEngine implements InstrumentEngine {
       // 弓の速さと圧力を目標に近づける。
       bowVel += (v.bowVelTarget - bowVel) * (v.released ? this.releaseCoef : v.attackCoef);
       force += (v.forceTarget - force) * this.forceCoef;
-      if (v.lift > 0 && --v.lift === 0) v.forceTarget = 0;
+      if (v.restore > 0 && --v.restore === 0) v.forceTarget = v.fullForce;
+      if (v.lift > 0 && --v.lift === 0) {
+        v.forceTarget = 0;
+        v.restore = 0;
+      }
 
       // ビブラート: 指を揺らして弦長（ナット側の遅延）を変える。
       let nutDelay = sp.nutDelay;

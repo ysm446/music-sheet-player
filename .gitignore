@@ -34,6 +34,7 @@ Thumbs.db
 # Electron メインプロセスのビルド成果物
 dist-electron/
 
-# 手元の楽譜（動作確認用の samples/test/ 以外は管理しない）
+# 手元の楽譜（動作確認用の samples/test/ と、下に挙げた曲以外は管理しない）
 samples/*
 !samples/test/
+!samples/vivaldi_summer_third_movement/
