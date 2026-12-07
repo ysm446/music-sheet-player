@@ -193,6 +193,15 @@ function sendZoom(action: "in" | "out" | "reset"): void {
   mainWindow?.webContents.send("view:zoom", action);
 }
 
+/** 配色（テーマ）。色の定義は src/theme.ts。選んだテーマは画面側が保存し、起動時にここへ伝える。 */
+const THEMES: ReadonlyArray<readonly [id: string, label: string]> = [
+  ["classic", "Classic"],
+  ["modern", "Modern"],
+  ["dark", "Dark"],
+  ["sepia", "Sepia"],
+];
+let currentTheme = "classic";
+
 function buildMenu(): void {
   const recentItems: MenuItemConstructorOptions[] =
     recentPaths.length === 0
@@ -229,6 +238,19 @@ function buildMenu(): void {
         { label: "楽譜を縮小", accelerator: "CmdOrCtrl+-", click: () => sendZoom("out") },
         { label: "楽譜を標準サイズに戻す", accelerator: "CmdOrCtrl+0", click: () => sendZoom("reset") },
         { type: "separator" },
+        {
+          label: "テーマ(&T)",
+          submenu: THEMES.map(([id, label]): MenuItemConstructorOptions => ({
+            label,
+            type: "radio",
+            checked: id === currentTheme,
+            click: () => {
+              currentTheme = id;
+              mainWindow?.webContents.send("view:theme", id);
+            },
+          })),
+        },
+        { type: "separator" },
         { label: "開発者ツール", accelerator: "F12", role: "toggleDevTools" },
       ],
     },
@@ -246,6 +268,12 @@ function initialScorePath(): string | undefined {
 }
 
 function registerIpc(): void {
+  ipcMain.on("view:theme-current", (_event, id: unknown) => {
+    if (typeof id !== "string" || id === currentTheme || !THEMES.some(([theme]) => theme === id)) return;
+    currentTheme = id;
+    buildMenu();
+  });
+
   ipcMain.handle("score:initial", async (): Promise<ScoreFile | null> => {
     const initial = initialScorePath();
     return initial ? openScorePath(initial) : null;

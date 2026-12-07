@@ -1,8 +1,22 @@
 :root {
   font-family: "Segoe UI", "Yu Gothic UI", sans-serif;
   font-size: 14px;
-  color: #222;
-  background: #f3f3f3;
+  /* 配色。テーマを切り替えると src/theme.ts の値で上書きされる（ここは Classic と同じ値）。 */
+  --bg: #f3f3f3;
+  --panel: #ffffff;
+  --border: #dddddd;
+  --text: #222222;
+  --muted: #666666;
+  --control: #fafafa;
+  --control-hover: #eaeaea;
+  --control-border: #bbbbbb;
+  --score-bg: #ffffff;
+  --visual-bg: #fbfbfb;
+  --accent: #2f6fd0;
+  --error: #b00020;
+  color: var(--text);
+  background: var(--bg);
+  accent-color: var(--accent);
 }
 
 * {
@@ -21,21 +35,22 @@ body {
   align-items: center;
   gap: 8px;
   padding: 8px 12px;
-  background: #fff;
-  border-bottom: 1px solid #ddd;
+  background: var(--panel);
+  border-bottom: 1px solid var(--border);
   flex-wrap: wrap;
 }
 
 .toolbar button {
   padding: 6px 12px;
-  border: 1px solid #bbb;
+  border: 1px solid var(--control-border);
   border-radius: 4px;
-  background: #fafafa;
+  background: var(--control);
+  color: inherit;
   cursor: pointer;
 }
 
 .toolbar button:hover:not(:disabled) {
-  background: #eaeaea;
+  background: var(--control-hover);
 }
 
 .toolbar button:disabled {
@@ -83,11 +98,11 @@ body {
 .sep {
   width: 1px;
   height: 24px;
-  background: #ddd;
+  background: var(--border);
 }
 
 .muted {
-  color: #777;
+  color: var(--muted);
 }
 
 .body {
@@ -97,11 +112,25 @@ body {
 }
 
 .parts {
+  flex: none;
   width: 220px;
   padding: 8px 12px;
-  background: #fff;
-  border-right: 1px solid #ddd;
+  background: var(--panel);
   overflow-y: auto;
+}
+
+/* 左の欄と楽譜の境界。ドラッグで左の欄の幅を変える。 */
+.resizer {
+  flex: none;
+  width: 5px;
+  background: var(--border);
+  cursor: col-resize;
+  touch-action: none;
+}
+
+.resizer:hover,
+.resizer.dragging {
+  background: var(--accent);
 }
 
 .parts h2 {
@@ -132,16 +161,75 @@ body {
   padding: 2px 4px;
   font: inherit;
   font-size: 12px;
+  color: inherit;
+  background: var(--control);
+  border: 1px solid var(--control-border);
+  border-radius: 3px;
+}
+
+.main-col {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
 }
 
 #score-wrap {
   flex: 1;
+  min-height: 0;
   overflow-y: auto;
-  background: #fff;
+  background: var(--score-bg);
+}
+
+.visual {
+  background: var(--visual-bg);
+  border-top: 1px solid var(--border);
+}
+
+.visual header {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 4px 10px;
+  font-size: 12px;
+}
+
+.visual button,
+.visual select {
+  font: inherit;
+  color: inherit;
+  background: var(--control);
+  border: 1px solid var(--control-border);
+  border-radius: 4px;
+  padding: 2px 8px;
+}
+
+.visual button {
+  cursor: pointer;
+}
+
+.visual button:hover {
+  background: var(--control-hover);
+}
+
+#visual-note {
+  color: var(--muted);
+}
+
+#visual-canvas {
+  display: block;
+  width: 100%;
+  height: 170px;
+}
+
+.visual.collapsed #visual-canvas,
+.visual.collapsed #visual-part,
+.visual.collapsed #visual-note {
+  display: none;
 }
 
 .acoustics {
-  border-top: 1px solid #ddd;
+  border-top: 1px solid var(--border);
   margin-top: 15px;
   padding-top: 10px;
 }
@@ -161,10 +249,10 @@ body {
 
 .message {
   padding: 24px;
-  color: #555;
+  color: var(--muted);
 }
 
 .message.error {
-  color: #b00020;
+  color: var(--error);
   white-space: pre-wrap;
 }

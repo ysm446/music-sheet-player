@@ -17,4 +17,8 @@ contextBridge.exposeInMainWorld("api", {
   onZoom: (callback: (action: "in" | "out" | "reset") => void) => {
     ipcRenderer.on("view:zoom", (_event, action: "in" | "out" | "reset") => callback(action));
   },
+  onTheme: (callback: (id: string) => void) => {
+    ipcRenderer.on("view:theme", (_event, id: string) => callback(id));
+  },
+  setTheme: (id: string) => ipcRenderer.send("view:theme-current", id),
 });

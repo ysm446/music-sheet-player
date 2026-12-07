@@ -2,7 +2,7 @@
  * 物理モデル音源の AudioWorklet の共通部分。メインスレッドから時刻付きのメッセージを受け取り、
  * サンプル単位の正確さで音源（InstrumentEngine）に渡す。
  */
-import type { InstrumentEngine, InstrumentMessage } from "./messages";
+import type { InstrumentEngine, InstrumentMessage, InstrumentOutput } from "./messages";
 
 // AudioWorkletGlobalScope の定義（DOM の型定義には含まれない）。
 declare const sampleRate: number;
@@ -61,6 +61,9 @@ export function registerInstrument(name: string, createEngine: (sampleRate: numb
           this.queue = message.part === undefined ? [] : this.queue.filter((n) => n.part !== message.part);
           this.engine.silence(message.part);
           break;
+        case "visualize":
+          this.engine.visualize?.(message.part);
+          break;
       }
     }
 
@@ -82,6 +85,8 @@ export function registerInstrument(name: string, createEngine: (sampleRate: numb
         this.engine.process(left, right, pos, next);
         pos = next;
       }
+      const snapshots = this.engine.drainSnapshots?.();
+      if (snapshots) this.port.postMessage({ type: "strings", snapshots } satisfies InstrumentOutput);
       return true;
     }
   }

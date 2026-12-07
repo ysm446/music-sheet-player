@@ -2,7 +2,7 @@ import pianoProcessorUrl from "./piano/processor.ts?worker&url";
 import bowedProcessorUrl from "./bowed/processor.ts?worker&url";
 import harpsichordProcessorUrl from "./harpsichord/processor.ts?worker&url";
 import fluteProcessorUrl from "./flute/processor.ts?worker&url";
-import type { InstrumentMessage } from "./worklet/messages";
+import type { InstrumentMessage, InstrumentOutput, StringSnapshot } from "./worklet/messages";
 import type { NoteEvent, Performance } from "./score";
 import { Acoustics, type Effect } from "./acoustics";
 
@@ -81,8 +81,12 @@ export class Player {
   /** 試し弾きで鳴らしている音と、それを止めるタイマー。 */
   private previewNotes: NoteEvent[] = [];
   private previewTimer?: number;
+  /** 楽器の動きを表示しているパート（null は表示なし）。 */
+  private visualPart: number | null = null;
 
   onEnd?: () => void;
+  /** 動きを表示しているパートの音源から、弦の形が届いたとき。 */
+  onStrings?: (snapshots: StringSnapshot[]) => void;
 
   get isPlaying(): boolean {
     return this.timer !== undefined;
@@ -114,9 +118,15 @@ export class Player {
       for (const name of Object.keys(MODELS) as Engine[]) {
         const node = new AudioWorkletNode(ctx, MODELS[name].processor, { numberOfInputs: 0, outputChannelCount: [2] });
         node.connect(this.acoustics.input);
+        node.port.onmessage = (event: MessageEvent<InstrumentOutput>) => {
+          // 音源を切り替えた直後に、前の音源から遅れて届いたものは捨てる。
+          if (this.visualPart === null || this.getEngine(this.visualPart) !== name) return;
+          if (event.data.type === "strings") this.onStrings?.(event.data.snapshots);
+        };
         this.models.set(name, node);
       }
       this.ctx = ctx;
+      if (this.visualPart !== null) this.post(this.getEngine(this.visualPart), { type: "visualize", part: this.visualPart });
       if (this.performance) this.applyParts();
       return ctx;
     })();
@@ -148,6 +158,7 @@ export class Player {
     // 同時刻なら noteOff を先に送り、同じ音の連打を正しく鳴らす。
     this.events.sort((a, b) => a.time - b.time || eventOrder(a) - eventOrder(b));
     this.muted.clear();
+    this.setVisualPart(null);
     this.engines.clear();
     this.applyParts();
   }
@@ -162,12 +173,23 @@ export class Player {
     const previous = this.getEngine(partIndex);
     if (!part || part.isDrum || previous === engine) return;
     this.engines.set(partIndex, engine);
+    if (partIndex === this.visualPart) {
+      this.post(previous, { type: "visualize", part: null });
+      this.post(engine, { type: "visualize", part: partIndex });
+    }
     // 切り替え前の音源で鳴っている音・予約済みの音を消し、ペダルも離す。
     this.post(previous, { type: "silence", part: partIndex });
     // 再生中なら、いまのペダルの状態を新しい音源に伝える。
     if (this.isPlaying && this.ctx && this.pedalDown.has(partIndex)) {
       this.sendPedal(partIndex, true, this.ctx.currentTime + LOOKAHEAD + 0.03);
     }
+  }
+
+  /** 楽器の動きを表示するパートを決める（null で止める）。そのパートの音源が、表示用のデータを送り始める。 */
+  setVisualPart(partIndex: number | null): void {
+    if (this.visualPart !== null) this.post(this.getEngine(this.visualPart), { type: "visualize", part: null });
+    this.visualPart = partIndex;
+    if (partIndex !== null) this.post(this.getEngine(partIndex), { type: "visualize", part: partIndex });
   }
 
   private sendPedal(partIndex: number, down: boolean, time: number): void {

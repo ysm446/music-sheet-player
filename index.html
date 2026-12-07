@@ -38,10 +38,21 @@
           <input id="echo" type="range" min="0" max="100" value="0" />
         </section>
       </aside>
-      <main id="score-wrap">
-        <div id="message" class="message">「楽譜を開く」から .mscz / .mxl / .musicxml ファイルを選んでください。</div>
-        <div id="score"></div>
-      </main>
+      <div id="parts-resizer" class="resizer" role="separator" aria-orientation="vertical" title="ドラッグで左の欄の幅を変える（ダブルクリックで元の幅）"></div>
+      <div class="main-col">
+        <main id="score-wrap">
+          <div id="message" class="message">「楽譜を開く」から .mscz / .mxl / .musicxml ファイルを選んでください。</div>
+          <div id="score"></div>
+        </main>
+        <section id="visual" class="visual" aria-label="楽器の動き">
+          <header>
+            <button id="visual-toggle" type="button" title="楽器の動きの表示を開く／閉じる" aria-expanded="true">▾ 楽器の動き</button>
+            <select id="visual-part" title="動きを表示するパート" disabled></select>
+            <span id="visual-note"></span>
+          </header>
+          <canvas id="visual-canvas"></canvas>
+        </section>
+      </div>
     </div>
     <script type="module" src="/src/main.ts"></script>
   </body>

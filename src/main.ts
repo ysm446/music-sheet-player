@@ -2,6 +2,8 @@ import { OpenSheetMusicDisplay, PointF2D } from "opensheetmusicdisplay";
 import type { ScoreFile } from "./api";
 import { Player, type Engine } from "./player";
 import { buildPerformance, type Part, type Performance, type Step } from "./score";
+import { DEFAULT_THEME, isThemeId, THEMES, type ThemeId } from "./theme";
+import { canVisualize, StringPanel } from "./visual";
 import "./style.css";
 
 function $<T extends HTMLElement>(id: string): T {
@@ -50,6 +52,103 @@ for (const effect of ["hall", "echo"] as const) {
 }
 let performance: Performance | undefined;
 let seeking = false;
+
+// ---- 左の欄の幅 ----
+
+const partsPane = document.querySelector<HTMLElement>(".parts")!;
+const partsResizer = $<HTMLDivElement>("parts-resizer");
+const PARTS_WIDTH_KEY = "parts-width";
+const DEFAULT_PARTS_WIDTH = 220;
+const MIN_PARTS_WIDTH = 160;
+
+/** 左の欄の幅を変える。楽譜の領域が狭くなりすぎないよう、ウインドウの幅の 6 割までにする。 */
+function setPartsWidth(width: number): void {
+  const max = Math.max(MIN_PARTS_WIDTH, window.innerWidth * 0.6);
+  partsPane.style.width = `${Math.round(Math.min(max, Math.max(MIN_PARTS_WIDTH, width)))}px`;
+}
+
+/** 幅を保存し、楽譜を新しい幅に合わせて描き直す。 */
+function commitPartsWidth(): void {
+  localStorage.setItem(PARTS_WIDTH_KEY, String(partsPane.offsetWidth));
+  if (performance) {
+    osmd.render();
+    osmd.cursor.update();
+  }
+}
+
+setPartsWidth(Number(localStorage.getItem(PARTS_WIDTH_KEY)) || DEFAULT_PARTS_WIDTH);
+
+partsResizer.addEventListener("pointerdown", (event) => {
+  if (event.button !== 0) return;
+  event.preventDefault();
+  partsResizer.setPointerCapture(event.pointerId);
+  partsResizer.classList.add("dragging");
+  const left = partsPane.getBoundingClientRect().left;
+  const move = (e: PointerEvent) => setPartsWidth(e.clientX - left);
+  const end = () => {
+    partsResizer.classList.remove("dragging");
+    partsResizer.removeEventListener("pointermove", move);
+    partsResizer.removeEventListener("pointerup", end);
+    partsResizer.removeEventListener("pointercancel", end);
+    commitPartsWidth();
+  };
+  partsResizer.addEventListener("pointermove", move);
+  partsResizer.addEventListener("pointerup", end);
+  partsResizer.addEventListener("pointercancel", end);
+});
+partsResizer.addEventListener("dblclick", () => {
+  setPartsWidth(DEFAULT_PARTS_WIDTH);
+  commitPartsWidth();
+});
+
+// ---- 楽器の動きの表示（楽譜の下のパネル） ----
+
+const visualSection = $<HTMLElement>("visual");
+const visualToggle = $<HTMLButtonElement>("visual-toggle");
+const visualPartSelect = $<HTMLSelectElement>("visual-part");
+const visualNote = $<HTMLSpanElement>("visual-note");
+const stringPanel = new StringPanel($<HTMLCanvasElement>("visual-canvas"));
+player.onStrings = (snapshots) => stringPanel.push(snapshots);
+
+const VISUAL_OPEN_KEY = "visual-open";
+let visualOpen = localStorage.getItem(VISUAL_OPEN_KEY) !== "0";
+
+/** パネルの開閉・表示するパート・そのパートの音源に合わせて、表示と音源からのデータの送信を切り替える。 */
+function updateVisual(): void {
+  visualSection.classList.toggle("collapsed", !visualOpen);
+  visualToggle.textContent = `${visualOpen ? "▾" : "▸"} 楽器の動き`;
+  visualToggle.setAttribute("aria-expanded", String(visualOpen));
+  const partIndex = visualPartSelect.value === "" ? undefined : Number(visualPartSelect.value);
+  const engine = partIndex === undefined ? undefined : player.getEngine(partIndex);
+  const shown = visualOpen && engine !== undefined && canVisualize(engine);
+  stringPanel.setInstrument(shown ? engine : null);
+  // 閉じている間や、表示できない音源のときは、音源からデータを送らせない。
+  player.setVisualPart(shown ? partIndex! : null);
+  visualNote.textContent =
+    partIndex === undefined
+      ? "楽譜を開くと表示されます"
+      : shown
+        ? "左がナット、右が駒。ゆっくり動いて見えるように、振動を間引いて表示しています"
+        : "この音源の動きの表示はまだありません（表示できるのはバイオリン、ビオラ、チェロ、コントラバス）";
+}
+
+/** 表示するパートの選択肢を作り直す。動きを表示できる音源の最初のパートを選ぶ。 */
+function setupVisualParts(perf: Performance): void {
+  const parts = perf.parts.filter((part) => !part.isDrum);
+  visualPartSelect.replaceChildren(...parts.map((part) => new Option(part.name, String(part.index))));
+  visualPartSelect.disabled = parts.length === 0;
+  const first = parts.find((part) => canVisualize(player.getEngine(part.index))) ?? parts[0];
+  visualPartSelect.value = first ? String(first.index) : "";
+  updateVisual();
+}
+
+visualToggle.addEventListener("click", () => {
+  visualOpen = !visualOpen;
+  localStorage.setItem(VISUAL_OPEN_KEY, visualOpen ? "1" : "0");
+  updateVisual();
+});
+visualPartSelect.addEventListener("change", updateVisual);
+updateVisual();
 
 // ---- 表示倍率 ----
 
@@ -193,6 +292,7 @@ function renderParts(perf: Performance, scoreName: string, partSounds: string[])
           const engine = select.value as Engine;
           player.setEngine(part.index, engine);
           localStorage.setItem(engineKey(scoreName, part.index), engine);
+          updateVisual();
         });
         li.append(select);
       }
@@ -200,6 +300,41 @@ function renderParts(perf: Performance, scoreName: string, partSounds: string[])
     }),
   );
 }
+
+// ---- 配色（テーマ） ----
+
+const THEME_KEY = "theme";
+
+/** 画面全体、楽譜、楽器の動きの表示の色を切り替える。メニューの「表示 → テーマ」から選ぶ。 */
+function applyTheme(id: ThemeId): void {
+  const theme = THEMES[id];
+  const root = document.documentElement;
+  for (const [name, value] of Object.entries(theme.vars)) root.style.setProperty(name, value);
+  root.style.colorScheme = theme.dark ? "dark" : "light";
+  // 楽譜の背景は CSS（--score-bg）で塗る。
+  const rules = osmd.EngravingRules;
+  rules.applyDefaultColorMusic(theme.score.music);
+  rules.StaffLineColor = theme.score.staffLine;
+  stringPanel.setColors(theme.visual);
+  if (performance) {
+    // 五線は楽譜の配置を計算するときに色が決まるので、計算からやり直す。
+    osmd.updateGraphic();
+    osmd.render();
+    // 計算をやり直すとカーソルが隠れて先頭に戻る。表示し直せば、次の画面更新で再生位置へ進む。
+    osmd.cursor.show();
+  }
+  localStorage.setItem(THEME_KEY, id);
+  // メニューの選択の印を合わせる。
+  window.api.setTheme(id);
+}
+
+{
+  const saved = localStorage.getItem(THEME_KEY);
+  applyTheme(isThemeId(saved) ? saved : DEFAULT_THEME);
+}
+window.api.onTheme((id) => {
+  if (isThemeId(id)) applyTheme(id);
+});
 
 // ---- 楽譜 ----
 
@@ -216,6 +351,7 @@ async function loadScore(file: ScoreFile): Promise<void> {
   osmd.cursor.show();
   player.setPerformance(performance);
   renderParts(performance, file.name, file.partSounds ?? []);
+  setupVisualParts(performance);
   seekInput.max = String(performance.totalTime);
   seekInput.value = "0";
   setupTempo(performance.initialBpm);

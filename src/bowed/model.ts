@@ -20,7 +20,7 @@
  * 摩擦の非線形で高い倍音が生じるので、弦と胴は出力の 2 倍のサンプリング周波数で計算する。
  */
 
-import type { InstrumentEngine } from "../worklet/messages";
+import type { InstrumentEngine, StringSnapshot } from "../worklet/messages";
 
 const OVERSAMPLE = 2;
 const MAX_VOICES = 16;
@@ -46,6 +46,18 @@ const LIFT_DELAY = 0.07;
 const VIBRATO_RAMP = 0.35;
 /** 弓の速さに混ぜる揺らぎ（弓の毛のざらつき）。 */
 const BOW_NOISE = 0.04;
+
+/**
+ * 表示用の弦の形の取り出し。弦は 1 秒に数百回振動するので、振動の周期に合わせて少しずつ
+ * ずらした瞬間を取り出し、ゆっくり動いて見えるようにする（ストロボ）。
+ * 1 秒におよそ VISUAL_RATE 回取り出し、見かけ上 1 秒に VISUAL_SLOW 周期ぶん進める。
+ */
+const VISUAL_RATE = 30;
+/** 弦の形を何点で取り出すか。 */
+const STRING_POINTS = 128;
+const VISUAL_SLOW = 1;
+/** 弦が滑り始めた瞬間に、周期の数え方を実際の振動へ寄せる強さ（音程のわずかなずれで見かけの速さが変わらないように）。 */
+const VISUAL_LOCK = 0.1;
 
 const SILENCE = 1e-5;
 const KILL_SECONDS = 0.015;
@@ -329,6 +341,9 @@ class Voice {
   noise = 0;
   seed = 1;
   quiet = 0;
+  /** 表示用: 発音から数えた振動の周期数と、次に弦の形を取り出す周期数。 */
+  visualPhase = 0;
+  visualNext = 0;
 
   constructor(size: number) {
     this.nut = new Float32Array(size);
@@ -349,6 +364,8 @@ class Voice {
     this.force = 0;
     this.noise = 0;
     this.quiet = 0;
+    this.visualPhase = 0;
+    this.visualNext = 0;
   }
 }
 
@@ -373,6 +390,10 @@ export class BowedEngine implements InstrumentEngine {
   private historyR = new Float64Array(DECIMATION.length);
   /** 音が鳴っていない状態が続いているサンプル数。 */
   private idle = 0;
+  /** 表示用に弦の形を取り出すパート（null は取り出さない）と、取り出した形。 */
+  private visualPart: number | null = null;
+  private snapshots: StringSnapshot[] = [];
+  private returned = new Float32Array(64);
 
   constructor(sampleRate: number, instrument: BowedInstrumentName = "violin") {
     this.instrument = BOWED_INSTRUMENTS[instrument];
@@ -466,6 +487,71 @@ export class BowedEngine implements InstrumentEngine {
     for (const v of this.voices) {
       if (v.active && v.kill === 0 && (part === undefined || v.part === part)) v.kill = 1;
     }
+  }
+
+  visualize(part: number | null): void {
+    this.visualPart = part;
+    this.snapshots = [];
+  }
+
+  drainSnapshots(): StringSnapshot[] | undefined {
+    if (this.snapshots.length === 0) return undefined;
+    const snapshots = this.snapshots;
+    this.snapshots = [];
+    return snapshots;
+  }
+
+  /**
+   * いまの弦の形（変位）を遅延線から求める。遅延線には弓から両側へ出ていった速度の波が入っていて、
+   * 弦の各点では、端へ向かう波と、端で反射して戻る波が重なっている。弦の傾きは 2 つの波の差に
+   * 比例するので、駒から順に足し合わせると変位になる。
+   * 損失は駒の 1 か所にまとめてあるので、指・ナットの側でわずかに 0 からずれる。そのずれは全体を傾けて消す。
+   * write は次に書き込む位置、nutDelay はビブラート込みのナット側の遅延。
+   */
+  private capture(v: Voice, write: number, nutDelay: number): void {
+    const { nut, bridge, sp } = v;
+    const mask = this.mask;
+    const last = write - 1;
+    const read = (line: Float32Array, delay: number): number => {
+      const whole = Math.floor(delay);
+      const frac = delay - whole;
+      return line[(last - whole) & mask] * (1 - frac) + line[(last - whole - 1) & mask] * frac;
+    };
+    // 弓から駒まで、弓から指までの片道の長さ（サンプル）。
+    const toBridge = sp.bridgeDelay / 2;
+    const length = toBridge + nutDelay / 2;
+    const shape = new Float32Array(STRING_POINTS);
+    const substeps = Math.max(1, Math.ceil(length / (STRING_POINTS - 1)));
+    const h = length / ((STRING_POINTS - 1) * substeps);
+    // 振幅は周期に比例する（低い音ほど大きい）ので、周期で割ってそろえる。
+    const scale = h / (2 * length);
+    // 駒で反射して戻る波は、駒での損失フィルターを通っている。フィルターのいまの出力（弓に届いた波）から
+    // 順にたどって、まだ弦の上にある波を求める。returned[n] は、弓まであと n サンプルの波。
+    const returning = Math.ceil(toBridge) + 2;
+    if (this.returned.length < returning) this.returned = new Float32Array(returning);
+    const returned = this.returned;
+    returned[0] = v.loss;
+    for (let n = 1; n < returning; n++) {
+      returned[n] = sp.lossB0 * bridge[(last - sp.bridgeDelay + n) & mask] + sp.lossP * returned[n - 1];
+    }
+    let y = 0;
+    for (let j = 1; j < STRING_POINTS; j++) {
+      for (let k = 0; k < substeps; k++) {
+        const x = ((j - 1) * substeps + k + 0.5) * h;
+        if (x < toBridge) {
+          const d = toBridge - x;
+          const whole = Math.floor(d);
+          const back = returned[whole] + (returned[whole + 1] - returned[whole]) * (d - whole);
+          y += (read(bridge, d) + back) * scale;
+        } else {
+          const d = x - toBridge;
+          y -= (read(nut, d) + read(nut, nutDelay - d)) * scale;
+        }
+      }
+      shape[j] = y;
+    }
+    for (let j = 1; j < STRING_POINTS; j++) shape[j] -= (y * j) / (STRING_POINTS - 1);
+    this.snapshots.push({ part: v.part, key: v.key, shape, released: v.released });
   }
 
   private random(v: Voice): number {
@@ -568,6 +654,11 @@ export class BowedEngine implements InstrumentEngine {
     const accentFall = 1 - Math.exp(-1 / (REBOW_FALL * fs));
     const accentRise = 1 - Math.exp(-1 / (REBOW_RISE * fs));
     let peak = 0;
+    // 表示用: 振動の周期を数えて、弦の形を取り出す瞬間を決める。
+    const visual = v.part === this.visualPart;
+    const periodRest = fs / sp.f0 - sp.nutDelay;
+    const visualCycles = Math.max(1, Math.round(sp.f0 / VISUAL_RATE));
+    const visualStep = visualCycles * (1 + VISUAL_SLOW / sp.f0);
 
     for (let i = 0; i < count; i++) {
       // 弓の速さと圧力を目標に近づける。
@@ -610,6 +701,7 @@ export class BowedEngine implements InstrumentEngine {
 
       // 摩擦を解いて、弦と弓の速度差 delta（滑り速度）を求める。
       let delta = relative;
+      const wasStuck = stuck;
       if (force > 1e-6) {
         const limit = force * MU_STATIC;
         const magnitude = relative < 0 ? -relative : relative;
@@ -636,6 +728,15 @@ export class BowedEngine implements InstrumentEngine {
       nut[write] = fromBridge + injected;
       bridge[write] = fromNut + injected;
       write = (write + 1) & mask;
+
+      if (visual) {
+        v.visualPhase += 1 / (nutDelay + periodRest);
+        if (wasStuck && !stuck) v.visualPhase -= (v.visualPhase - Math.round(v.visualPhase)) * VISUAL_LOCK;
+        if (v.visualPhase >= v.visualNext) {
+          this.capture(v, write, nutDelay);
+          v.visualNext = Math.max(v.visualNext, v.visualPhase - visualStep) + visualStep;
+        }
+      }
 
       // 駒に届く波が、胴を鳴らす力になる。
       if (killStep > 0) fade = Math.max(0, fade - killStep);
