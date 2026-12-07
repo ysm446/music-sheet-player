@@ -16,6 +16,7 @@
  *   その遮断周波数を弾く強さに連動させて、弱い音ほど柔らかくしている。
  * - ビブラート: 指で弦長を揺らす。鳴り始めてしばらくしてからかかる。胴の共鳴を通ることで音量と音色も揺れる。
  * - 胴: 共鳴（空気の共鳴、表板・裏板の共鳴、駒の山）を並列の共振フィルターで表す。
+ *   バイオリンは、その上に幅の狭い共鳴を密に重ねて、倍音ごとの強さの違いを作る。
  *
  * 摩擦の非線形で高い倍音が生じるので、弦と胴は出力の 2 倍のサンプリング周波数で計算する。
  */
@@ -73,6 +74,11 @@ export interface BowedInstrument {
    */
   bodyScaleLow: number;
   bodyScaleHigh: number;
+  /**
+   * 胴の細かい共鳴の強さ（0 でなし）。ビブラートで音程が揺れると、倍音が細かい山と谷を横切って、
+   * 倍音ごとに別々に強さが揺れる。いまはバイオリンだけに入れている。
+   */
+  bodyDetail: number;
   /** 音色のローパスの遮断周波数の倍率。大きい楽器ほど暗い音にする。 */
   toneScale: number;
   /** ビブラートの速さ（Hz）、深さ（周波数の比。0.006 で約 ±10 セント）、始まるまでの時間（秒）。 */
@@ -87,15 +93,17 @@ export const BOWED_INSTRUMENTS = {
   violin: {
     bodyScaleLow: 1,
     bodyScaleHigh: 1,
+    bodyDetail: 1,
     toneScale: 1,
     vibratoRate: 5.7,
-    vibratoDepth: 0.006,
+    vibratoDepth: 0.008,
     vibratoDelay: 0.2,
     outGain: [[55, 1.5], [60, 1], [84, 1], [100, 0.8]],
   },
   viola: {
     bodyScaleLow: 0.82,
     bodyScaleHigh: 0.9,
+    bodyDetail: 0,
     toneScale: 0.85,
     vibratoRate: 5.4,
     vibratoDepth: 0.0055,
@@ -105,6 +113,7 @@ export const BOWED_INSTRUMENTS = {
   cello: {
     bodyScaleLow: 0.38,
     bodyScaleHigh: 0.6,
+    bodyDetail: 0,
     toneScale: 0.6,
     vibratoRate: 5.0,
     vibratoDepth: 0.005,
@@ -114,6 +123,7 @@ export const BOWED_INSTRUMENTS = {
   contrabass: {
     bodyScaleLow: 0.22,
     bodyScaleHigh: 0.45,
+    bodyDetail: 0,
     toneScale: 0.45,
     vibratoRate: 4.6,
     vibratoDepth: 0.0035,
@@ -167,35 +177,117 @@ const BODY_MODES: ReadonlyArray<readonly [number, number, number, number]> = [
   [5500, 4, 0.3, 0],
 ];
 
+/**
+ * 胴の細かい共鳴。実際の胴は 1 kHz より上に共鳴が密に並び、倍音ごとに強さが数 dB ずつ違う。
+ * 上の BODY_MODES はその大まかな形（山の包み）だけなので、その上に幅の狭い共鳴を重ねる。
+ * 個々の周波数は実測ではなく、1 オクターブに FINE_PER_OCTAVE 本の間隔で、決まった乱数でずらして置く
+ * （毎回同じ並びになる）。強さは、その周波数での大まかな形の強さに対する比で決める。
+ * 1 つおきに、大まかな形に強め合う向き（山。比は FINE_PEAK の範囲）と、打ち消す向き（谷。FINE_DIP の範囲）
+ * で足す。谷の比は 1 に近づけない（近いと、その音だけ抜ける深い谷になる）。
+ */
+const FINE_PER_OCTAVE = 14;
+const FINE_RANGE = [650, 9000];
+const FINE_PEAK = [0.5, 1.1];
+const FINE_DIP = [0.3, 0.55];
+
 class Body {
-  private count = BODY_MODES.length;
-  private b0 = new Float64Array(this.count);
-  private a1 = new Float64Array(this.count);
-  private a2 = new Float64Array(this.count);
-  private gainL = new Float64Array(this.count);
-  private gainR = new Float64Array(this.count);
+  private count = 0;
+  private b0: Float64Array;
+  private a1: Float64Array;
+  private a2: Float64Array;
+  private gainL: Float64Array;
+  private gainR: Float64Array;
   private x1 = 0;
   private x2 = 0;
-  private y1 = new Float64Array(this.count);
-  private y2 = new Float64Array(this.count);
+  private y1: Float64Array;
+  private y2: Float64Array;
 
   constructor(fs: number, instrument: BowedInstrument) {
+    const detail = instrument.bodyDetail;
+    const fineCount = detail > 0 ? Math.ceil(Math.log2(FINE_RANGE[1] / FINE_RANGE[0]) * FINE_PER_OCTAVE) : 0;
+    const size = BODY_MODES.length + fineCount;
+    this.b0 = new Float64Array(size);
+    this.a1 = new Float64Array(size);
+    this.a2 = new Float64Array(size);
+    this.gainL = new Float64Array(size);
+    this.gainR = new Float64Array(size);
+    this.y1 = new Float64Array(size);
+    this.y2 = new Float64Array(size);
+
     BODY_MODES.forEach(([violinFreq, q, gain, pan], i) => {
       // 700 Hz 以下は低い共鳴の倍率、2.8 kHz 以上は高い共鳴の倍率、その間はなめらかにつなぐ。
       const blend = Math.min(1, Math.max(0, Math.log2(violinFreq / 700) / 2));
       const freq = violinFreq * (instrument.bodyScaleLow + (instrument.bodyScaleHigh - instrument.bodyScaleLow) * blend);
-      const w = (2 * Math.PI * freq) / fs;
-      const alpha = Math.sin(w) / (2 * q);
-      // 共振の頂点で振幅 1 になる帯域通過フィルター
-      this.b0[i] = alpha / (1 + alpha);
-      this.a1[i] = (-2 * Math.cos(w)) / (1 + alpha);
-      this.a2[i] = (1 - alpha) / (1 + alpha);
       // 隣り合う共鳴の符号を変えて、間の周波数が打ち消し合って深い谷になるのを避ける。
-      const sign = i % 2 === 0 ? 1 : -1;
-      const angle = ((pan * 0.5 + 0.5) * Math.PI) / 2;
-      this.gainL[i] = sign * gain * Math.cos(angle);
-      this.gainR[i] = sign * gain * Math.sin(angle);
+      this.add(fs, freq, q, (i % 2 === 0 ? 1 : -1) * gain, pan);
     });
+    if (fineCount === 0) return;
+
+    let seed = 0x9e3779b9;
+    const random = (): number => {
+      seed ^= seed << 13;
+      seed ^= seed >>> 17;
+      seed ^= seed << 5;
+      seed >>>= 0;
+      return seed / 4294967296;
+    };
+    const broad = BODY_MODES.length;
+    const step = 2 ** (1 / FINE_PER_OCTAVE);
+    let center = FINE_RANGE[0];
+    for (let n = 0; n < fineCount; n++, center *= step) {
+      const freq = center * step ** (0.8 * (random() - 0.5));
+      // 高い共鳴ほど減衰が速い（幅が広い）。
+      const q = interp(freq, [[650, 60], [3000, 45], [9000, 30]]) * (0.8 + 0.4 * random());
+      const pan = 1.2 * (random() - 0.5);
+      const peak = n % 2 === 0;
+      const range = peak ? FINE_PEAK : FINE_DIP;
+      const amount = detail * (range[0] + (range[1] - range[0]) * random());
+      // その周波数での大まかな形（左右）。細かい共鳴は頂点で位相が 0 なので、大まかな形の実部と
+      // 同じ符号で足すと頂点で強め合い、逆の符号で足すと打ち消す。
+      const [reL, imL, reR, imR] = this.response(fs, freq, broad);
+      const angle = ((pan * 0.5 + 0.5) * Math.PI) / 2;
+      const sign = (reL * Math.cos(angle) + reR * Math.sin(angle) < 0 ? -1 : 1) * (peak ? 1 : -1);
+      const level = Math.sqrt((reL * reL + imL * imL + reR * reR + imR * imR) / 2);
+      this.add(fs, freq, q, sign * amount * level * Math.SQRT2, pan);
+    }
+  }
+
+  /** 共鳴を 1 つ足す。頂点で振幅 1 になる帯域通過フィルターに、強さ（符号つき）と左右の位置を付ける。 */
+  private add(fs: number, freq: number, q: number, gain: number, pan: number): void {
+    const i = this.count++;
+    const w = (2 * Math.PI * freq) / fs;
+    const alpha = Math.sin(w) / (2 * q);
+    this.b0[i] = alpha / (1 + alpha);
+    this.a1[i] = (-2 * Math.cos(w)) / (1 + alpha);
+    this.a2[i] = (1 - alpha) / (1 + alpha);
+    const angle = ((pan * 0.5 + 0.5) * Math.PI) / 2;
+    this.gainL[i] = gain * Math.cos(angle);
+    this.gainR[i] = gain * Math.sin(angle);
+  }
+
+  /** はじめの count 個の共鳴を合わせた、周波数 freq での応答 [左の実部, 左の虚部, 右の実部, 右の虚部]。 */
+  private response(fs: number, freq: number, count: number): [number, number, number, number] {
+    const w = (2 * Math.PI * freq) / fs;
+    const c1 = Math.cos(w);
+    const s1 = Math.sin(w);
+    const c2 = Math.cos(2 * w);
+    const s2 = Math.sin(2 * w);
+    const out: [number, number, number, number] = [0, 0, 0, 0];
+    for (let m = 0; m < count; m++) {
+      // b0 (1 - z^-2) / (1 + a1 z^-1 + a2 z^-2)
+      const nr = this.b0[m] * (1 - c2);
+      const ni = this.b0[m] * s2;
+      const dr = 1 + this.a1[m] * c1 + this.a2[m] * c2;
+      const di = -this.a1[m] * s1 - this.a2[m] * s2;
+      const d = dr * dr + di * di;
+      const re = (nr * dr + ni * di) / d;
+      const im = (ni * dr - nr * di) / d;
+      out[0] += re * this.gainL[m];
+      out[1] += im * this.gainL[m];
+      out[2] += re * this.gainR[m];
+      out[3] += im * this.gainR[m];
+    }
+    return out;
   }
 
   process(input: Float32Array, outL: Float32Array, outR: Float32Array, count: number): void {
