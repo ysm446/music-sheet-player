@@ -80,6 +80,18 @@ export function strokeShape(t: number, duration: number): number {
   return 1 + depth - 2.2 * depth * (0.5 - 0.5 * Math.cos(Math.PI * x));
 }
 
+/**
+ * 弓の毛が擦れる音。弦が弓から滑っている間だけ、滑る速さに比例した雑音を、駒から胴に伝わる力に足す。
+ * 弦は 1 周期に 1 回滑るので、雑音は音の高さに合わせて断続する。音色のローパスは通さない
+ * （弱い音でも擦れる音は残る）。雑音は HISS_CUTOFF（Hz。楽器の音色の倍率を掛ける）より上の成分だけにする。
+ * 弾き始めは、HISS_ATTACK 倍まで強め、HISS_ATTACK_TIME 秒の速さで元に戻す（弾き始めのかすれ）。
+ * スラーの途中の音では強めない。
+ */
+const HISS_LEVEL = 0.15;
+const HISS_CUTOFF = 1500;
+const HISS_ATTACK = 6;
+const HISS_ATTACK_TIME = 0.05;
+
 /** 弓の速さに混ぜる揺らぎ（弓の毛のざらつき）。 */
 const BOW_NOISE = 0.04;
 
@@ -119,6 +131,8 @@ export interface BowedInstrument {
   bodyDetail: number;
   /** 音色のローパスの遮断周波数の倍率。大きい楽器ほど暗い音にする。 */
   toneScale: number;
+  /** 弓の毛が擦れる音の強さの倍率（0 でなし）。 */
+  bowHiss: number;
   /** ビブラートの速さ（Hz）、深さ（周波数の比。0.006 で約 ±10 セント）、始まるまでの時間（秒）。 */
   vibratoRate: number;
   vibratoDepth: number;
@@ -135,6 +149,7 @@ export const BOWED_INSTRUMENTS = {
     bodyScaleHigh: 1,
     bodyDetail: 1,
     toneScale: 1,
+    bowHiss: 1,
     vibratoRate: 5.7,
     vibratoDepth: 0.008,
     vibratoDelay: 0.2,
@@ -146,6 +161,7 @@ export const BOWED_INSTRUMENTS = {
     bodyScaleHigh: 0.9,
     bodyDetail: 1,
     toneScale: 0.85,
+    bowHiss: 1,
     vibratoRate: 5.4,
     vibratoDepth: 0.0055,
     vibratoDelay: 0.22,
@@ -157,6 +173,7 @@ export const BOWED_INSTRUMENTS = {
     bodyScaleHigh: 0.6,
     bodyDetail: 1,
     toneScale: 0.6,
+    bowHiss: 1,
     vibratoRate: 5.0,
     vibratoDepth: 0.005,
     vibratoDelay: 0.25,
@@ -168,6 +185,7 @@ export const BOWED_INSTRUMENTS = {
     bodyScaleHigh: 0.45,
     bodyDetail: 1,
     toneScale: 0.45,
+    bowHiss: 1,
     vibratoRate: 4.6,
     vibratoDepth: 0.0035,
     vibratoDelay: 0.3,
@@ -427,7 +445,7 @@ export function computeStringParams(key: number, fs: number, instrument: BowedIn
  */
 export function toneCutoff(velocity: number, f0: number, scale: number): number {
   const v = Math.min(127, Math.max(1, velocity)) / 127;
-  return Math.max(900 * scale * 2 ** (3.5 * v), 2.5 * f0);
+  return Math.max(1400 * scale * 2 ** (2.9 * v), 2.5 * f0);
 }
 
 /** MIDI ベロシティ（1〜127）を弓の速さ（m/s）にする。 */
@@ -513,6 +531,9 @@ class Voice {
   driftPhase = new Float64Array(8);
   noise = 0;
   seed = 1;
+  /** 弓の毛が擦れる音: 乱数の状態（弓の揺らぎの乱数とは別に持つ）と、低い成分を除くフィルターの状態。 */
+  hissSeed = 1;
+  hissLow = 0;
   quiet = 0;
   /** 表示用: 発音から数えた振動の周期数と、次に弦の形を取り出す周期数。 */
   visualPhase = 0;
@@ -536,6 +557,7 @@ class Voice {
     this.bowVel = 0;
     this.force = 0;
     this.noise = 0;
+    this.hissLow = 0;
     this.quiet = 0;
     this.visualPhase = 0;
     this.visualNext = 0;
@@ -625,6 +647,7 @@ export class BowedEngine implements InstrumentEngine {
       voice.part = part;
       voice.key = key;
       voice.seed = (this.clock * 2654435761 + key * 97 + 1) >>> 0 || 1;
+      voice.hissSeed = (voice.seed * 747796405 + 2891336453) >>> 0 || 1;
     }
     voice.sp = sp;
     let cutoff = toneCutoff(velocity, sp.f0, this.instrument.toneScale);
@@ -910,6 +933,12 @@ export class BowedEngine implements InstrumentEngine {
     let bowVel = v.bowVel;
     let force = v.force;
     let noise = v.noise;
+    let hissSeed = v.hissSeed;
+    let hissLow = v.hissLow;
+    const hissCoef = 1 - Math.exp((-2 * Math.PI * HISS_CUTOFF * this.instrument.toneScale) / fs);
+    // 弾き始めのかすれ。ひと弓の始まりからの時間で決める（スラーの途中の音は、ひと弓の続きなので強めない）。
+    const hissLevel =
+      HISS_LEVEL * this.instrument.bowHiss * (1 + (HISS_ATTACK - 1) * Math.exp(-v.strokeAge / (HISS_ATTACK_TIME * fs)));
     let fade = v.kill > 0 ? v.kill : 1;
     let accent = v.accent;
     const accentFall = 1 - Math.exp(-1 / (REBOW_FALL * fs));
@@ -1009,7 +1038,14 @@ export class BowedEngine implements InstrumentEngine {
       } else {
         accent += (1 - accent) * accentRise;
       }
-      const sample = tone2 * gain * fade * accent;
+      // 弓の毛が擦れる音。滑っている間だけ出る。
+      hissSeed ^= hissSeed << 13;
+      hissSeed ^= hissSeed >>> 17;
+      hissSeed ^= hissSeed << 5;
+      const white = (hissSeed >>> 0) / 4294967296 - 0.5;
+      hissLow += (white - hissLow) * hissCoef;
+      const hiss = stuck ? 0 : (white - hissLow) * (delta < 0 ? -delta : delta) * hissLevel;
+      const sample = (tone2 + hiss) * gain * fade * accent;
       bus[i] += sample;
       if (v.pan !== 0) this.sideBus[i] += sample * v.pan;
       const magnitude = fromBridgeRaw < 0 ? -fromBridgeRaw : fromBridgeRaw;
@@ -1025,6 +1061,8 @@ export class BowedEngine implements InstrumentEngine {
     v.bowVel = bowVel;
     v.force = force;
     v.noise = noise;
+    v.hissSeed = hissSeed >>> 0;
+    v.hissLow = hissLow;
 
     if (killStep > 0) {
       v.kill = fade;
