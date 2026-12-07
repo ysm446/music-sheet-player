@@ -257,23 +257,55 @@ function savedEngine(scoreName: string, part: Part, sound: string): Engine {
   return saved !== null && saved in ENGINE_LABELS ? (saved as Engine) : defaultEngine(part, sound);
 }
 
+/** 鳴らないパート（オフ、またはほかのパートがソロ）の名前を薄くする。 */
+function updatePartStates(): void {
+  for (const li of partsList.querySelectorAll<HTMLLIElement>("li[data-part]")) {
+    li.classList.toggle("silent", player.isSilent(Number(li.dataset.part)));
+  }
+}
+
 function renderParts(perf: Performance, scoreName: string, partSounds: string[]): void {
   // パート数が合わない場合は対応が取れないので、instrument-sound は使わない。
   const sounds = partSounds.length === perf.parts.length ? partSounds : [];
   partsList.replaceChildren(
     ...perf.parts.map((part) => {
       const li = document.createElement("li");
-      const label = document.createElement("label");
-      const checkbox = document.createElement("input");
-      checkbox.type = "checkbox";
-      checkbox.checked = true;
-      checkbox.title = "チェックを外すとミュート";
-      checkbox.addEventListener("change", () => player.setMuted(part.index, !checkbox.checked));
+      const row = document.createElement("div");
+      row.className = "part-row";
       const name = document.createElement("span");
+      name.className = "part-name";
       // 打楽器の物理モデルはまだないので、音は出ない。
       name.textContent = part.isDrum ? `${part.name}（打楽器・音なし）` : part.name;
-      label.append(checkbox, name);
-      li.append(label);
+      // オン／オフ: このパートを鳴らすか。ソロ: 押したパートだけを鳴らす（複数のパートで押せる）。
+      const onButton = document.createElement("button");
+      onButton.type = "button";
+      onButton.className = "part-switch";
+      onButton.setAttribute("role", "switch");
+      onButton.setAttribute("aria-checked", "true");
+      onButton.setAttribute("aria-label", `${part.name} を鳴らす`);
+      onButton.title = "オン／オフ（オフにすると、このパートを鳴らさない）";
+      onButton.addEventListener("click", () => {
+        const on = onButton.getAttribute("aria-checked") !== "true";
+        onButton.setAttribute("aria-checked", String(on));
+        player.setMuted(part.index, !on);
+        updatePartStates();
+      });
+      const soloButton = document.createElement("button");
+      soloButton.type = "button";
+      soloButton.className = "part-solo";
+      soloButton.textContent = "S";
+      soloButton.setAttribute("aria-pressed", "false");
+      soloButton.setAttribute("aria-label", `${part.name} をソロにする`);
+      soloButton.title = "ソロ（押したパートだけを鳴らす。複数のパートで押せる）";
+      soloButton.addEventListener("click", () => {
+        const solo = soloButton.getAttribute("aria-pressed") !== "true";
+        soloButton.setAttribute("aria-pressed", String(solo));
+        player.setSolo(part.index, solo);
+        updatePartStates();
+      });
+      row.append(name, onButton, soloButton);
+      li.dataset.part = String(part.index);
+      li.append(row);
       if (!part.isDrum) {
         const select = document.createElement("select");
         select.title = "このパートを鳴らす音源";

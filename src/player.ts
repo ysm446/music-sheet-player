@@ -78,6 +78,8 @@ export class Player {
   private pausedAt = 0;
   private rate = 1;
   private muted = new Set<number>();
+  /** ソロにしたパート。1 つでもあれば、ソロのパートだけを鳴らす。 */
+  private solo = new Set<number>();
   /** 試し弾きで鳴らしている音と、それを止めるタイマー。 */
   private previewNotes: NoteEvent[] = [];
   private previewTimer?: number;
@@ -158,6 +160,7 @@ export class Player {
     // 同時刻なら noteOff を先に送り、同じ音の連打を正しく鳴らす。
     this.events.sort((a, b) => a.time - b.time || eventOrder(a) - eventOrder(b));
     this.muted.clear();
+    this.solo.clear();
     this.setVisualPart(null);
     this.engines.clear();
     this.applyParts();
@@ -266,7 +269,7 @@ export class Player {
     this.acoustics?.clear();
     this.applyEffects();
     const notes = perf.notes.filter(
-      (n) => n.time <= seconds + 1e-6 && n.time + n.duration > seconds + 1e-6 && !this.muted.has(n.partIndex),
+      (n) => n.time <= seconds + 1e-6 && n.time + n.duration > seconds + 1e-6 && !this.isSilent(n.partIndex),
     );
     if (notes.length === 0) return;
     for (const n of notes) this.sendNote(n.partIndex, n.key, n.velocity, true, ctx.currentTime);
@@ -308,8 +311,32 @@ export class Player {
   }
 
   setMuted(partIndex: number, muted: boolean): void {
-    if (muted) this.muted.add(partIndex);
-    else this.muted.delete(partIndex);
+    this.changeSilent(() => {
+      if (muted) this.muted.add(partIndex);
+      else this.muted.delete(partIndex);
+    });
+  }
+
+  setSolo(partIndex: number, solo: boolean): void {
+    this.changeSilent(() => {
+      if (solo) this.solo.add(partIndex);
+      else this.solo.delete(partIndex);
+    });
+  }
+
+  /** そのパートを鳴らさないか。オフにしたパートと、ほかのパートがソロのときのソロでないパート。 */
+  isSilent(partIndex: number): boolean {
+    return this.muted.has(partIndex) || (this.solo.size > 0 && !this.solo.has(partIndex));
+  }
+
+  /** オフ・ソロの設定を変え、それで鳴らさなくなったパートの音（鳴っている音と予約済みの音）をすぐ消す。 */
+  private changeSilent(change: () => void): void {
+    const parts = this.performance?.parts.map((part) => part.index) ?? [];
+    const before = parts.map((part) => this.isSilent(part));
+    change();
+    parts.forEach((part, i) => {
+      if (!before[i] && this.isSilent(part)) this.postAll({ type: "silence", part });
+    });
   }
 
   private halt(keepTail = false): void {
@@ -336,7 +363,7 @@ export class Player {
         this.sendPedal(e.partIndex, e.on, time);
         continue;
       }
-      if (e.on && this.muted.has(e.partIndex)) continue;
+      if (e.on && this.isSilent(e.partIndex)) continue;
       if (e.bowedOnly !== undefined && e.bowedOnly !== (MODELS[this.getEngine(e.partIndex)].url === bowedProcessorUrl)) continue;
       this.sendNote(e.partIndex, e.key, e.velocity, e.on, time, e.slurFrom);
     }
