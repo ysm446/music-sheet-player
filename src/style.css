@@ -17,6 +17,8 @@
   color: var(--text);
   background: var(--bg);
   accent-color: var(--accent);
+  /* スクロールバー: つまみの色、溝の色。 */
+  scrollbar-color: var(--control-border) var(--panel);
 }
 
 * {
@@ -54,6 +56,39 @@ body {
 }
 
 .toolbar button:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+/* スライダー。細い線と小さいつまみにする。つまみより左は --ratio（0〜1。src/main.ts が設定）まで色を付ける。 */
+input[type="range"] {
+  appearance: none;
+  height: 12px;
+  margin: 0;
+  background: transparent;
+  cursor: pointer;
+}
+
+input[type="range"]::-webkit-slider-runnable-track {
+  height: 3px;
+  border-radius: 2px;
+  background: linear-gradient(
+    to right,
+    var(--accent) calc(5px + (100% - 10px) * var(--ratio, 0)),
+    var(--control-border) calc(5px + (100% - 10px) * var(--ratio, 0))
+  );
+}
+
+input[type="range"]::-webkit-slider-thumb {
+  appearance: none;
+  width: 10px;
+  height: 10px;
+  margin-top: -3.5px;
+  border-radius: 50%;
+  background: var(--accent);
+}
+
+input[type="range"]:disabled {
   opacity: 0.5;
   cursor: default;
 }
@@ -179,6 +214,7 @@ body {
   min-height: 0;
   overflow-y: auto;
   background: var(--score-bg);
+  scrollbar-color: var(--control-border) var(--score-bg);
 }
 
 .visual {

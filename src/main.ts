@@ -537,6 +537,18 @@ function syncCursor(seconds: number): void {
   }
 }
 
+/** スライダーの、つまみより左に色を付ける範囲（style.css の --ratio）を、いまの値に合わせる。 */
+function syncSliders(): void {
+  for (const input of document.querySelectorAll<HTMLInputElement>('input[type="range"]')) {
+    const min = Number(input.min);
+    const range = Number(input.max) - min;
+    const ratio = range > 0 ? (input.valueAsNumber - min) / range : 0;
+    input.style.setProperty("--ratio", String(Math.min(1, Math.max(0, ratio))));
+  }
+}
+// 操作中はすぐに反映する。プログラムから値を変えた場合は、次の画面更新（frame）で反映される。
+document.addEventListener("input", syncSliders);
+
 /** 画面の再生位置・カーソルを更新する。rAF はウィンドウが隠れると止まるのでタイマーで回す。 */
 function frame(): void {
   if (performance) {
@@ -546,6 +558,7 @@ function frame(): void {
     syncCursor(pos);
     updateTempoLabel(pos);
   }
+  syncSliders();
 }
 
 async function openInitialScore(): Promise<void> {
