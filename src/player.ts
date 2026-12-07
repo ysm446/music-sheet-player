@@ -3,7 +3,7 @@ import processorUrl from "spessasynth_lib/dist/spessasynth_processor.min.js?url"
 import pianoProcessorUrl from "./piano/processor.ts?worker&url";
 import bowedProcessorUrl from "./bowed/processor.ts?worker&url";
 import type { InstrumentMessage } from "./worklet/messages";
-import type { Performance } from "./score";
+import type { NoteEvent, Performance } from "./score";
 
 /** 物理モデル音源の種類と、その AudioWorklet。 */
 const MODELS = {
@@ -30,6 +30,9 @@ const START_DELAY = LOOKAHEAD + 0.1;
 /** 同じ音の連打が区切れて聞こえるよう、音の長さを少し縮める。 */
 const LEGATO = 0.95;
 const MASTER_GAIN = 1.5;
+/** 試し弾き（止まっているときに楽譜をクリックして鳴らす音）の長さの範囲（秒）。 */
+const PREVIEW_MIN = 0.3;
+const PREVIEW_MAX = 1.5;
 
 /** 音符の発音・消音、またはペダル（pedal が true のとき、on = 踏む）。 */
 interface TimedEvent {
@@ -64,6 +67,9 @@ export class Player {
   private pausedAt = 0;
   private rate = 1;
   private muted = new Set<number>();
+  /** 試し弾きで鳴らしている音と、それを止めるタイマー。 */
+  private previewNotes: NoteEvent[] = [];
+  private previewTimer?: number;
 
   onEnd?: () => void;
 
@@ -202,6 +208,7 @@ export class Player {
 
   async play(): Promise<void> {
     if (!this.ctx || !this.performance || this.isPlaying) return;
+    this.endPreview();
     await this.ctx.resume();
     if (this.pausedAt >= this.performance.totalTime) this.pausedAt = 0;
     this.startSongTime = this.pausedAt;
@@ -230,9 +237,61 @@ export class Player {
   /** 再生位置を移す。再生中だった場合は、移した先から再生を再開してから完了する。 */
   async seek(seconds: number): Promise<void> {
     const wasPlaying = this.isPlaying;
-    this.halt();
+    // 止まっているときは、鳴らす音が予約されていないので、試し弾きの音だけ止めればよい
+    // （halt は少し先の時刻にも全消音を予約するので、直後の試し弾きが切れてしまう）。
+    if (wasPlaying) this.halt();
+    else this.endPreview();
     this.pausedAt = Math.max(0, seconds);
     if (wasPlaying) await this.play();
+  }
+
+  /**
+   * 試し弾き: 止まっているときに、曲の seconds の位置で鳴っている音（そこから始まる音と、
+   * 前から伸びている音）を短く鳴らす。
+   * ミュートしたパートは鳴らさない。再生中は何もしない。
+   */
+  async preview(seconds: number): Promise<void> {
+    const ctx = this.ctx;
+    const perf = this.performance;
+    if (!ctx || !perf || this.isPlaying) return;
+    await ctx.resume();
+    if (this.isPlaying) return;
+    this.endPreview();
+    const notes = perf.notes.filter(
+      (n) => n.time <= seconds + 1e-6 && n.time + n.duration > seconds + 1e-6 && !this.muted.has(n.partIndex),
+    );
+    if (notes.length === 0) return;
+    for (const n of notes) this.sendNote(n.partIndex, n.key, n.velocity, true, ctx.currentTime);
+    this.previewNotes = notes;
+    // 音符の残りの長さだけ鳴らす。長い音符は途中で切り、短い音符も聞き取れる長さにする。
+    const longest = (Math.max(...notes.map((n) => n.time + n.duration - seconds)) * LEGATO) / this.rate;
+    const length = Math.min(PREVIEW_MAX, Math.max(PREVIEW_MIN, longest));
+    this.previewTimer = window.setTimeout(() => this.endPreview(), length * 1000);
+  }
+
+  /** 試し弾きの音を止める。 */
+  private endPreview(): void {
+    if (this.previewTimer !== undefined) {
+      window.clearTimeout(this.previewTimer);
+      this.previewTimer = undefined;
+    }
+    const time = this.ctx?.currentTime ?? 0;
+    for (const n of this.previewNotes) this.sendNote(n.partIndex, n.key, 0, false, time);
+    this.previewNotes = [];
+  }
+
+  /** パートの音源に、発音（on）または消音を送る。time は AudioContext の時刻。 */
+  private sendNote(partIndex: number, key: number, velocity: number, on: boolean, time: number): void {
+    const part = this.performance?.parts[partIndex];
+    if (!part) return;
+    const engine = part.isDrum ? "soundfont" : this.getEngine(partIndex);
+    if (engine !== "soundfont") {
+      this.post(engine, { type: "note", on, part: partIndex, key, velocity, time });
+    } else if (on) {
+      this.synth?.noteOn(part.channel, key, velocity, { time });
+    } else {
+      this.synth?.noteOff(part.channel, key, { time });
+    }
   }
 
   /** テンポ倍率（1 = 楽譜どおり）。再生中でも途切れずに切り替える。 */
@@ -252,6 +311,7 @@ export class Player {
   }
 
   private halt(): void {
+    this.endPreview();
     if (this.timer !== undefined) {
       window.clearInterval(this.timer);
       this.timer = undefined;
@@ -272,28 +332,19 @@ export class Player {
 
   private tick(): void {
     const ctx = this.ctx;
-    const synth = this.synth;
     const perf = this.performance;
     if (!ctx || !perf) return;
 
     const horizon = this.startSongTime + (ctx.currentTime + LOOKAHEAD - this.startCtxTime) * this.rate;
     while (this.nextEventIndex < this.events.length && this.events[this.nextEventIndex].time <= horizon) {
       const e = this.events[this.nextEventIndex++];
-      const part = perf.parts[e.partIndex];
-      const at = { time: this.startCtxTime + (e.time - this.startSongTime) / this.rate };
+      const time = this.startCtxTime + (e.time - this.startSongTime) / this.rate;
       if (e.pedal) {
-        this.sendPedal(e.partIndex, e.on, at.time);
+        this.sendPedal(e.partIndex, e.on, time);
         continue;
       }
       if (e.on && this.muted.has(e.partIndex)) continue;
-      const engine = part.isDrum ? "soundfont" : this.getEngine(e.partIndex);
-      if (engine !== "soundfont") {
-        this.post(engine, { type: "note", on: e.on, part: e.partIndex, key: e.key, velocity: e.velocity, time: at.time });
-      } else if (e.on) {
-        synth?.noteOn(part.channel, e.key, e.velocity, at);
-      } else {
-        synth?.noteOff(part.channel, e.key, at);
-      }
+      this.sendNote(e.partIndex, e.key, e.velocity, e.on, time);
     }
 
     if (this.position >= perf.totalTime + 0.5) {

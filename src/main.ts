@@ -303,7 +303,12 @@ scoreEl.addEventListener("click", (event) => {
     if (!target || Math.abs(step.time - current) < Math.abs(target.time - current)) target = step;
   }
   if (!target) return;
-  void player.seek(target.time).then(updateButtons);
+  const time = target.time;
+  // 再生中はそこから再生を続ける。止まっているときは、その位置の音を鳴らして確かめられるようにする。
+  void player.seek(time).then(() => {
+    updateButtons();
+    return player.preview(time);
+  });
 });
 
 // ---- テンポ（BPM） ----
