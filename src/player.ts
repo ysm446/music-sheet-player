@@ -1,14 +1,16 @@
 import { WorkletSynthesizer } from "spessasynth_lib";
 import processorUrl from "spessasynth_lib/dist/spessasynth_processor.min.js?url";
 import pianoProcessorUrl from "./piano/processor.ts?worker&url";
-import violinProcessorUrl from "./violin/processor.ts?worker&url";
+import bowedProcessorUrl from "./bowed/processor.ts?worker&url";
 import type { InstrumentMessage } from "./worklet/messages";
 import type { Performance } from "./score";
 
 /** 物理モデル音源の種類と、その AudioWorklet。 */
 const MODELS = {
   piano: { url: pianoProcessorUrl, processor: "piano-processor" },
-  violin: { url: violinProcessorUrl, processor: "violin-processor" },
+  violin: { url: bowedProcessorUrl, processor: "violin-processor" },
+  viola: { url: bowedProcessorUrl, processor: "viola-processor" },
+  cello: { url: bowedProcessorUrl, processor: "cello-processor" },
 } as const;
 export type ModelEngine = keyof typeof MODELS;
 
@@ -88,8 +90,11 @@ export class Player {
     this.ctxReady ??= (async () => {
       const ctx = new AudioContext();
       await ctx.audioWorklet.addModule(processorUrl);
+      // 擦弦楽器は 1 つのモジュールに複数のプロセッサーが入っているので、同じ URL は 1 回だけ読み込む。
+      for (const url of new Set(Object.values(MODELS).map((model) => model.url))) {
+        await ctx.audioWorklet.addModule(url);
+      }
       for (const name of Object.keys(MODELS) as ModelEngine[]) {
-        await ctx.audioWorklet.addModule(MODELS[name].url);
         const node = new AudioWorkletNode(ctx, MODELS[name].processor, { numberOfInputs: 0, outputChannelCount: [2] });
         node.connect(ctx.destination);
         this.models.set(name, node);

@@ -99,6 +99,8 @@ const ENGINE_LABELS: Record<Engine, string> = {
   soundfont: "SoundFont",
   piano: "ピアノ（物理モデル）",
   violin: "バイオリン（物理モデル）",
+  viola: "ビオラ（物理モデル）",
+  cello: "チェロ（物理モデル）",
 };
 
 /** 音源の選択は楽譜のファイル名とパートごとに覚えておく。 */
@@ -106,29 +108,30 @@ function engineKey(scoreName: string, partIndex: number): string {
   return `engine:${scoreName}:${partIndex}`;
 }
 
-/** General MIDI のバイオリンとフィドルのプログラム番号。 */
-const VIOLIN_PROGRAMS = [40, 110];
-/** パート名からの判定。チェロ（violoncello / violoncelle）はバイオリンに含めない。 */
-const VIOLIN_NAME = /violin|violon(?!c)|geige|fiddle|ヴァイオリン|バイオリン/i;
-const PIANO_NAME = /piano|klavier|ピアノ/i;
+/**
+ * 物理モデルのある楽器の見分け方。sound は instrument-sound の先頭、name はパート名、
+ * programs は General MIDI のプログラム番号。上から順に調べる。
+ * バイオリンの名前には、チェロ（violoncello / violoncelle）を含めない。
+ */
+const ENGINE_RULES: { engine: Engine; sound: string; name: RegExp; programs: number[] }[] = [
+  { engine: "cello", sound: "strings.cello", name: /cello|violoncell|チェロ/i, programs: [42] },
+  { engine: "viola", sound: "strings.viola", name: /viola|bratsche|ヴィオラ|ビオラ/i, programs: [41] },
+  { engine: "violin", sound: "strings.violin", name: /violin|violon(?!c)|geige|fiddle|ヴァイオリン|バイオリン/i, programs: [40, 110] },
+  { engine: "piano", sound: "keyboard.piano", name: /piano|klavier|ピアノ/i, programs: [0, 1, 2, 3, 4, 5, 6, 7] },
+];
 
 /**
- * 物理モデルのある楽器（ピアノ、バイオリン）のパートは、選択がなければ物理モデルで鳴らす。
+ * 物理モデルのある楽器（ピアノ、バイオリン、ビオラ、チェロ）のパートは、選択がなければ物理モデルで鳴らす。
  * 楽器は、instrument-sound（例: strings.violin）、パート名、MIDI の音色番号の順に見て決める。
  * MuseScore 4 の書き出しでは音色番号がどの楽器もピアノになることがあるので、音色番号は最後に見る。
  */
 function defaultEngine(part: Part, sound: string): Engine {
   if (part.isDrum) return "soundfont";
-  if (sound) {
-    if (sound.startsWith("keyboard.piano")) return "piano";
-    if (sound.startsWith("strings.violin")) return "violin";
-    return "soundfont";
-  }
-  if (VIOLIN_NAME.test(part.name)) return "violin";
-  if (PIANO_NAME.test(part.name)) return "piano";
-  if (part.program < 8) return "piano";
-  if (VIOLIN_PROGRAMS.includes(part.program)) return "violin";
-  return "soundfont";
+  if (sound) return ENGINE_RULES.find((rule) => sound.startsWith(rule.sound))?.engine ?? "soundfont";
+  return (
+    ENGINE_RULES.find((rule) => rule.name.test(part.name)) ??
+    ENGINE_RULES.find((rule) => rule.programs.includes(part.program))
+  )?.engine ?? "soundfont";
 }
 
 function savedEngine(scoreName: string, part: Part, sound: string): Engine {

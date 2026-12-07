@@ -1,5 +1,6 @@
 /**
- * バイオリンの物理モデル音源（DSP 本体）。
+ * 擦弦楽器（バイオリン、ビオラ、チェロ）の物理モデル音源（DSP 本体）。
+ * 弦と弓のモデルは共通で、楽器ごとに胴の共鳴・音色・ビブラートを変える。
  *
  * Web Audio に依存しない。AudioWorklet（processor.ts）から使うほか、Node で単体で動かして検証できる。
  * Node の型除去でそのまま実行できるよう、enum やコンストラクター引数プロパティは使わない。
@@ -24,11 +25,8 @@ import type { InstrumentEngine } from "../worklet/messages";
 const OVERSAMPLE = 2;
 const MAX_VOICES = 16;
 const BLOCK = 128;
-/**
- * 発音できる範囲。バイオリンの最低音は G3（55）だが、C3（48）までは同じモデルで安定して鳴る。
- * それより低い音は振動が安定しないので鳴らさない。
- */
-const MIN_KEY = 48;
+/** 発音できる範囲。チェロの最低音は C2（36）で、それより少し下まで鳴らせるようにしてある。 */
+const MIN_KEY = 28;
 const MAX_KEY = 108;
 
 /** 弦長に対する弓の位置（駒から）。 */
@@ -44,10 +42,7 @@ const RELEASE_TIME = 0.03;
 /** 離鍵してから弓を弦から離すまでの時間（秒）。この間、止まった弓が弦の振動を抑える。 */
 const LIFT_DELAY = 0.07;
 
-const VIBRATO_RATE = 5.7;
-/** ビブラートの深さ（周波数の比）。0.006 で約 ±10 セント。 */
-const VIBRATO_DEPTH = 0.006;
-const VIBRATO_DELAY = 0.2;
+/** ビブラートが始まってから、深さが最大になるまでの時間（秒）。 */
 const VIBRATO_RAMP = 0.35;
 /** 弓の速さに混ぜる揺らぎ（弓の毛のざらつき）。 */
 const BOW_NOISE = 0.04;
@@ -57,6 +52,56 @@ const KILL_SECONDS = 0.015;
 const OUTPUT_GAIN = 0.13;
 
 type Points = ReadonlyArray<readonly [number, number]>;
+
+/** 楽器ごとの設定。 */
+export interface BowedInstrument {
+  /**
+   * 胴の共鳴の周波数を、バイオリンの何倍にするか。低い共鳴（空気・板の共鳴）と高い共鳴（駒の山）で分ける。
+   * 大きい楽器ほど共鳴が低いが、高い共鳴は大きさほどには下がらない。
+   */
+  bodyScaleLow: number;
+  bodyScaleHigh: number;
+  /** 音色のローパスの遮断周波数の倍率。大きい楽器ほど暗い音にする。 */
+  toneScale: number;
+  /** ビブラートの速さ（Hz）、深さ（周波数の比。0.006 で約 ±10 セント）、始まるまでの時間（秒）。 */
+  vibratoRate: number;
+  vibratoDepth: number;
+  vibratoDelay: number;
+  /** 音域ごとの音量バランスの補正（出力を測って調整した値）。 */
+  outGain: Points;
+}
+
+export const BOWED_INSTRUMENTS = {
+  violin: {
+    bodyScaleLow: 1,
+    bodyScaleHigh: 1,
+    toneScale: 1,
+    vibratoRate: 5.7,
+    vibratoDepth: 0.006,
+    vibratoDelay: 0.2,
+    outGain: [[55, 1.5], [60, 1], [84, 1], [100, 0.8]],
+  },
+  viola: {
+    bodyScaleLow: 0.82,
+    bodyScaleHigh: 0.9,
+    toneScale: 0.85,
+    vibratoRate: 5.4,
+    vibratoDepth: 0.0055,
+    vibratoDelay: 0.22,
+    outGain: [[48, 1.6], [54, 1.3], [57, 1], [96, 1]],
+  },
+  cello: {
+    bodyScaleLow: 0.38,
+    bodyScaleHigh: 0.6,
+    toneScale: 0.6,
+    vibratoRate: 5.0,
+    vibratoDepth: 0.005,
+    vibratoDelay: 0.25,
+    outGain: [[36, 2.2], [45, 1.6], [51, 1], [84, 1]],
+  },
+} as const satisfies Record<string, BowedInstrument>;
+
+export type BowedInstrumentName = keyof typeof BOWED_INSTRUMENTS;
 
 /** 折れ線補間。範囲外は端の値にする。 */
 function interp(x: number, points: Points): number {
@@ -80,7 +125,7 @@ function lowpassGain(p: number, w: number): number {
 }
 
 /**
- * 胴の共鳴: [周波数 Hz, Q, 強さ, 左右の位置 -1〜1]。
+ * バイオリンの胴の共鳴: [周波数 Hz, Q, 強さ, 左右の位置 -1〜1]。ほかの楽器は周波数を下げて使う。
  * 275 Hz 付近が f 字孔の空気の共鳴、450〜550 Hz が表板・裏板の主な共鳴、2〜3 kHz が駒の山。
  * 値は一般的なバイオリンの特性を目安に置いたもの。
  */
@@ -113,8 +158,11 @@ class Body {
   private y1 = new Float64Array(this.count);
   private y2 = new Float64Array(this.count);
 
-  constructor(fs: number) {
-    BODY_MODES.forEach(([freq, q, gain, pan], i) => {
+  constructor(fs: number, instrument: BowedInstrument) {
+    BODY_MODES.forEach(([violinFreq, q, gain, pan], i) => {
+      // 700 Hz 以下は低い共鳴の倍率、2.8 kHz 以上は高い共鳴の倍率、その間はなめらかにつなぐ。
+      const blend = Math.min(1, Math.max(0, Math.log2(violinFreq / 700) / 2));
+      const freq = violinFreq * (instrument.bodyScaleLow + (instrument.bodyScaleHigh - instrument.bodyScaleLow) * blend);
       const w = (2 * Math.PI * freq) / fs;
       const alpha = Math.sin(w) / (2 * q);
       // 共振の頂点で振幅 1 になる帯域通過フィルター
@@ -169,14 +217,15 @@ export interface StringParams {
   outGain: number;
 }
 
-export function computeStringParams(key: number, fs: number): StringParams {
+export function computeStringParams(key: number, fs: number, instrument: BowedInstrument): StringParams {
   const f0 = 440 * 2 ** ((key - 69) / 12);
   const w = (2 * Math.PI * f0) / fs;
-  // 高い弦ほど高域の損失が少ない（E 線は明るい）。
+  // 高い弦ほど高域の損失が少ない（E 線は明るい）。低い音でも遮断周波数は下げない
+  // （下げると倍音ごとの遅延がずれて、音程が下がる）。楽器ごとの音の暗さは、胴と音色のローパスで付ける。
   const cutoff = interp(key, [[55, 5500], [76, 9000], [100, 12000]]);
   const lossP = Math.exp((-2 * Math.PI * cutoff) / fs);
-  // 開放弦の G3 は長く、指で押さえた音は短く響く。
-  const t60 = key <= 55 ? 3 : interp(key, [[56, 1.5], [88, 0.8]]);
+  // 弦の響きの長さ。長すぎると、弾き始めに振動が安定するまで時間がかかる。
+  const t60 = interp(key, [[28, 1], [55, 1.2], [88, 0.8]]);
   const loopGain = Math.min(0.999, 10 ** (-3 / (t60 * f0)) / lowpassGain(lossP, w));
 
   const period = fs / f0;
@@ -188,20 +237,17 @@ export function computeStringParams(key: number, fs: number): StringParams {
     nutDelay,
     lossB0: loopGain * (1 - lossP),
     lossP,
-    outGain: interp(key, OUT_GAIN_TILT),
+    outGain: interp(key, instrument.outGain),
   };
 }
-
-/** 音域ごとの音量バランスの補正（出力を測って調整した値）。 */
-const OUT_GAIN_TILT: Points = [[55, 1.5], [60, 1], [84, 1], [100, 0.8]];
 
 /**
  * 弾く強さによる音色。駒から胴に伝わる力にかけるローパス（2 段）の遮断周波数（Hz）。
  * 基音まで削らないよう、基音の 2.5 倍より下にはしない。
  */
-export function toneCutoff(velocity: number, f0: number): number {
+export function toneCutoff(velocity: number, f0: number, scale: number): number {
   const v = Math.min(127, Math.max(1, velocity)) / 127;
-  return Math.max(900 * 2 ** (3.5 * v), 2.5 * f0);
+  return Math.max(900 * scale * 2 ** (3.5 * v), 2.5 * f0);
 }
 
 /** MIDI ベロシティ（1〜127）を弓の速さ（m/s）にする。 */
@@ -212,15 +258,20 @@ export function bowVelocity(velocity: number): number {
 
 /**
  * 弓の圧力（F / 2Z、速度の単位）。弓の速さに比例させる。
- * 比が小さすぎると振動が安定せず、大きすぎると音程が下がって潰れた音になるので、
- * 安定して鳴る範囲に収める。低い音は強めにしないと安定せず、高い音は音程が下がりやすいので弱める。
+ * 比が小さすぎると 1 周期に 2 回滑る弱い振動になり、大きすぎると音程が下がって潰れた音になるので、
+ * 安定して鳴る範囲に収める。高い音は音程が下がりやすいので弱める。
+ * 低い音（C3 より下）は、圧力が強いと弾き始めに振動が安定するまで 1 秒近くかかるので弱める。
+ * 値は、音域ごとに圧力を変えて、弾き始めの安定の速さと音程を測って決めた。
  */
 export function bowForce(velocity: number, key: number): number {
   const v = Math.min(127, Math.max(1, velocity)) / 127;
-  const ratio = (BOW_FORCE_RATIO[0] + BOW_FORCE_RATIO[1] * v) * interp(key, [[55, 1.5], [64, 1], [76, 1], [100, 0.6]]);
+  const ratio = (BOW_FORCE_RATIO[0] + BOW_FORCE_RATIO[1] * v) * interp(key, BOW_FORCE_BY_KEY);
   return bowVelocity(velocity) * ratio + BOW_FORCE_OFFSET;
 }
 const BOW_FORCE_RATIO = [3.5, 1.5];
+const BOW_FORCE_BY_KEY: Points = [[43, 0.75], [48, 1.4], [55, 1.5], [64, 1], [76, 1], [100, 0.6]];
+/** 弓を動かし始める時間の、音域による倍率。低い音はゆっくり動かし始めた方が早く安定する。 */
+const ATTACK_BY_KEY: Points = [[43, 1.4], [55, 1]];
 const BOW_FORCE_OFFSET = 0.03;
 
 class Voice {
@@ -276,7 +327,8 @@ class Voice {
   }
 }
 
-export class ViolinEngine implements InstrumentEngine {
+export class BowedEngine implements InstrumentEngine {
+  private instrument: BowedInstrument;
   /** 内部のサンプリング周波数（出力の 2 倍）。 */
   private fs: number;
   private voices: Voice[] = [];
@@ -294,18 +346,21 @@ export class ViolinEngine implements InstrumentEngine {
   /** 2 倍の周波数から出力の周波数に落とすフィルターの履歴（左右）。 */
   private historyL = new Float64Array(DECIMATION.length);
   private historyR = new Float64Array(DECIMATION.length);
+  /** 音が鳴っていない状態が続いているサンプル数。 */
+  private idle = 0;
 
-  constructor(sampleRate: number) {
+  constructor(sampleRate: number, instrument: BowedInstrumentName = "violin") {
+    this.instrument = BOWED_INSTRUMENTS[instrument];
     this.fs = sampleRate * OVERSAMPLE;
     const lowest = 440 * 2 ** ((MIN_KEY - 69) / 12);
     let size = 1024;
     while (size < (this.fs / lowest) * 1.05 + 8) size *= 2;
     this.mask = size - 1;
     for (let i = 0; i < MAX_VOICES; i++) this.voices.push(new Voice(size));
-    this.body = new Body(this.fs);
+    this.body = new Body(this.fs, this.instrument);
     this.forceCoef = 1 - Math.exp(-1 / (FORCE_TIME * this.fs));
     this.releaseCoef = 1 - Math.exp(-1 / (RELEASE_TIME * this.fs));
-    for (let key = MIN_KEY; key <= MAX_KEY; key++) this.params.set(key, computeStringParams(key, this.fs));
+    for (let key = MIN_KEY; key <= MAX_KEY; key++) this.params.set(key, computeStringParams(key, this.fs, this.instrument));
   }
 
   get activeVoices(): number {
@@ -318,7 +373,7 @@ export class ViolinEngine implements InstrumentEngine {
     this.partGain.set(part, gain);
   }
 
-  /** バイオリンにペダルはない。 */
+  /** 擦弦楽器にペダルはない。 */
   setPedal(): void {}
 
   noteOn(part: number, key: number, velocity: number): void {
@@ -339,7 +394,7 @@ export class ViolinEngine implements InstrumentEngine {
       voice.seed = (this.clock * 2654435761 + key * 97 + 1) >>> 0 || 1;
     }
     voice.sp = sp;
-    voice.toneCoef = 1 - Math.exp((-2 * Math.PI * toneCutoff(velocity, sp.f0)) / this.fs);
+    voice.toneCoef = 1 - Math.exp((-2 * Math.PI * toneCutoff(velocity, sp.f0, this.instrument.toneScale)) / this.fs);
     voice.released = false;
     voice.kill = 0;
     voice.quiet = 0;
@@ -349,10 +404,10 @@ export class ViolinEngine implements InstrumentEngine {
     voice.bowVelTarget = bowVelocity(velocity);
     voice.forceTarget = bowForce(velocity, key);
     // 弱い音ほど、弓をゆっくり動かし始める。
-    const attack = interp(velocity, [[20, 0.07], [127, 0.025]]);
+    const attack = interp(velocity, [[20, 0.07], [127, 0.025]]) * interp(key, ATTACK_BY_KEY);
     voice.attackCoef = 1 - Math.exp(-1 / (attack * this.fs));
     // ビブラートの速さと始まりの位相は、音ごとに少し変える。
-    voice.vibratoRate = VIBRATO_RATE * (0.94 + 0.12 * this.random(voice));
+    voice.vibratoRate = this.instrument.vibratoRate * (0.94 + 0.12 * this.random(voice));
     voice.vibratoPhase = 0;
   }
 
@@ -407,6 +462,16 @@ export class ViolinEngine implements InstrumentEngine {
   private processBlock(outL: Float32Array, outR: Float32Array, offset: number, count: number): void {
     const inner = count * OVERSAMPLE;
     const { bus, bodyL, bodyR, historyL, historyR } = this;
+    // 鳴っている音がなく、胴の響きも消えたあとは計算を省く。
+    if (this.voices.some((v) => v.active)) {
+      this.idle = 0;
+    } else if (this.idle > this.fs) {
+      outL.fill(0, offset, offset + count);
+      outR.fill(0, offset, offset + count);
+      return;
+    } else {
+      this.idle += inner;
+    }
     bus.fill(0, 0, inner);
     for (const v of this.voices) if (v.active) this.renderVoice(v, inner);
     this.body.process(bus, bodyL, bodyR, inner);
@@ -442,7 +507,8 @@ export class ViolinEngine implements InstrumentEngine {
     const p = sp.lossP;
     const fs = this.fs;
     const vibratoStep = (2 * Math.PI * v.vibratoRate) / fs;
-    const vibratoStart = VIBRATO_DELAY * fs;
+    const vibratoStart = this.instrument.vibratoDelay * fs;
+    const vibratoDepth = this.instrument.vibratoDepth;
     const vibratoRamp = VIBRATO_RAMP * fs;
     const killStep = v.kill > 0 ? 1 / (KILL_SECONDS * fs) : 0;
     const gain = sp.outGain * (this.partGain.get(v.part) ?? 1);
@@ -470,7 +536,7 @@ export class ViolinEngine implements InstrumentEngine {
       let nutDelay = sp.nutDelay;
       const sinceStart = v.elapsed++ - vibratoStart;
       if (sinceStart > 0) {
-        const depth = VIBRATO_DEPTH * (sinceStart < vibratoRamp ? sinceStart / vibratoRamp : 1);
+        const depth = vibratoDepth * (sinceStart < vibratoRamp ? sinceStart / vibratoRamp : 1);
         v.vibratoPhase += vibratoStep;
         nutDelay *= 1 - depth * Math.sin(v.vibratoPhase);
       }
