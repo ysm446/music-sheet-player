@@ -18,13 +18,23 @@
  * - 響板: 短い遅延ネットワーク（FDN）で胴鳴りを付ける。ハンマーの打撃音も響板に入れる。
  */
 
-import type { InstrumentEngine } from "../worklet/messages";
+import type { InstrumentEngine, KeyboardSnapshot } from "../worklet/messages";
 
 const MAX_VOICES = 48;
 const MAX_STRINGS = 3;
 const MAX_DISPERSION = 16;
 /** 弦長に対する打弦点の位置（アグラフ側から）。 */
 const STRIKE_POSITION = 0.12;
+
+/**
+ * 表示用の状態の取り出し。振動は速すぎて見えないので、周期に合わせて少しずつずらした瞬間を取り出し、
+ * ゆっくり動いて見えるようにする（ストロボ）。
+ * 1 秒におよそ VISUAL_RATE 回取り出し、見かけ上 1 秒に VISUAL_SLOW 周期ぶん進める。
+ */
+const VISUAL_RATE = 30;
+const VISUAL_SLOW = 1;
+/** 弦の形を何点で取り出すか。 */
+const STRING_POINTS = 64;
 const HAMMER_OVERSAMPLE = 8;
 const HAMMER_MAX_SECONDS = 0.012;
 /** 物理パラメーターを定義している鍵の範囲（A0〜C8）。範囲外の音は端の値で鳴らす。 */
@@ -442,6 +452,9 @@ class Voice {
   force: Float32Array;
   forceLength = 0;
   forcePos = 0;
+  /** 表示用: 発音から数えた振動の周期数と、次に弦の形を取り出す周期数。 */
+  visualPhase = 0;
+  visualNext = 0;
 
   constructor(stringSize: number, excitationSize: number) {
     this.strings = [];
@@ -458,6 +471,8 @@ class Voice {
     this.write = 0;
     this.level = 0;
     this.quiet = 0;
+    this.visualPhase = 0;
+    this.visualNext = 0;
   }
 }
 
@@ -627,6 +642,9 @@ export class PianoEngine implements InstrumentEngine {
   private hpIn = [0, 0];
   private hpOut = [0, 0];
   private hpCoef: number;
+  /** 表示用に弦の形を取り出すパート（null は取り出さない）と、取り出した形。 */
+  private visualPart: number | null = null;
+  private snapshots: KeyboardSnapshot[] = [];
 
   constructor(sampleRate: number) {
     this.fs = sampleRate;
@@ -722,6 +740,73 @@ export class PianoEngine implements InstrumentEngine {
     }
   }
 
+  visualize(part: number | null): void {
+    this.visualPart = part;
+    this.snapshots = [];
+  }
+
+  drainSnapshots(): KeyboardSnapshot[] | undefined {
+    if (this.snapshots.length === 0) return undefined;
+    const snapshots = this.snapshots;
+    this.snapshots = [];
+    return snapshots;
+  }
+
+  /**
+   * いまの弦の形（変位）を遅延線から求める。遅延線には、打弦点から駒へ向かい、駒とアグラフ（鍵盤側の端）で
+   * 反転して打弦点に戻るまでの、弦を 1 往復する速度の波が入っている。
+   * 弦の各点では、駒へ向かう波と、駒で反転して戻る波が重なっている。弦の傾きは 2 つの波の差に比例するので、
+   * 鍵盤側の端から順に足し合わせると変位になる。振幅は周期で割ってそろえる（弦の速度に比例する大きさ）。
+   * 分散・調律・損失のフィルターの中にある波は取り出せないので、駒の側に残るわずかなずれは全体を傾けて消す。
+   * 打鍵の直後は、打弦点とアグラフの間の波がまだ遅延線に入っていない（励振にまとめてある）ので、その区間は正確でない。
+   */
+  private capture(v: Voice, write: number): void {
+    const kp = v.kp;
+    const mask = this.mask;
+    const last = write - 1;
+    const shapes: Float32Array[] = [];
+    for (let s = 0; s < kp.strings; s++) {
+      const buffer = v.strings[s];
+      const length = kp.delay[s];
+      // 波が弦を 1 往復する時間（サンプル）。遅延線の長さに、フィルターの遅延が加わる。
+      const period = this.fs / kp.f0;
+      // delay サンプル前に遅延線に入った波。1 周（period）のうち、遅延線の先（フィルターの中）にあるぶんは、
+      // 遅延線の最後の値で代える。
+      const read = (delay: number): number => {
+        const wrapped = Math.min(length - 1, ((delay % period) + period) % period);
+        const whole = Math.floor(wrapped);
+        const frac = wrapped - whole;
+        return buffer[(last - whole) & mask] * (1 - frac) + buffer[(last - Math.min(length - 1, whole + 1)) & mask] * frac;
+      };
+      // 打弦点の位置（鍵盤側の端から。サンプル）。
+      const strike = STRIKE_POSITION * period;
+      const half = period / 2;
+      const substeps = Math.max(1, Math.ceil(half / (STRING_POINTS - 1)));
+      const h = half / ((STRING_POINTS - 1) * substeps);
+      const shape = new Float32Array(STRING_POINTS);
+      let y = 0;
+      for (let j = 1; j < STRING_POINTS; j++) {
+        for (let k = 0; k < substeps; k++) {
+          const x = ((j - 1) * substeps + k + 0.5) * h;
+          // 駒へ向かう波は x - strike だけ前に、戻る波は period - strike - x だけ前に打弦点を出た。
+          y -= (read(period - strike - x) + read(x - strike)) * (h / period);
+        }
+        shape[j] = y;
+      }
+      for (let j = 1; j < STRING_POINTS; j++) shape[j] -= (y * j) / (STRING_POINTS - 1);
+      shapes.push(shape);
+    }
+    this.snapshots.push({
+      kind: "keyboard",
+      part: v.part,
+      key: v.key,
+      shapes,
+      strike: v.age,
+      position: STRIKE_POSITION,
+      released: v.released,
+    });
+  }
+
   private allocate(): Voice {
     let best: Voice | undefined;
     let bestScore = Infinity;
@@ -799,6 +884,11 @@ export class PianoEngine implements InstrumentEngine {
     let excitationPos = v.excitationPos;
     const excitationLength = v.excitationLength;
     let peak = 0;
+    // 表示用: 振動の周期を数えて、弦の形を取り出す瞬間を決める。
+    const visual = v.part === this.visualPart;
+    const visualCycles = Math.max(1, Math.round(kp.f0 / VISUAL_RATE));
+    const visualStep = visualCycles * (1 + VISUAL_SLOW / kp.f0);
+    const phaseStep = kp.f0 / this.fs;
 
     for (let i = 0; i < count; i++) {
       const input = excitationPos < excitationLength ? excitation[excitationPos++] : 0;
@@ -823,6 +913,13 @@ export class PianoEngine implements InstrumentEngine {
       const bridge = coupling * sum;
       for (let s = 0; s < strings; s++) v.strings[s][write] = (stringOut[s] - bridge) * feedback + input;
       write = (write + 1) & mask;
+      if (visual) {
+        v.visualPhase += phaseStep;
+        if (v.visualPhase >= v.visualNext) {
+          this.capture(v, write);
+          v.visualNext = Math.max(v.visualNext, v.visualPhase - visualStep) + visualStep;
+        }
+      }
       mono[i] = sum;
       const magnitude = sum < 0 ? -sum : sum;
       if (magnitude > peak) peak = magnitude;

@@ -14,7 +14,7 @@
  * また、非線形が対称に近く奇数倍音ばかりが出るので、出力に 2 乗の成分を足して偶数倍音を補う。
  * 非線形で高い倍音が出るので、出力の 2 倍のサンプリング周波数で計算する。
  */
-import type { InstrumentEngine } from "../worklet/messages";
+import type { FluteSnapshot, InstrumentEngine } from "../worklet/messages";
 
 const OVERSAMPLE = 2;
 const MAX_VOICES = 8;
@@ -61,6 +61,18 @@ const RETONGUE_FALL = 0.004;
 const RETONGUE_RISE = 0.012;
 
 const OUTPUT_GAIN = 0.05;
+
+/**
+ * 表示用の状態の取り出し。振動は速すぎて見えないので、周期に合わせて少しずつずらした瞬間を取り出し、
+ * ゆっくり動いて見えるようにする（ストロボ）。
+ * 1 秒におよそ VISUAL_RATE 回取り出し、見かけ上 1 秒に VISUAL_SLOW 周期ぶん進める。
+ */
+const VISUAL_RATE = 30;
+const VISUAL_SLOW = 1;
+/** 管から戻る波が負から正に変わる瞬間に、周期の数え方を実際の振動へ寄せる強さ（音程のわずかなずれで見かけの速さが変わらないように）。 */
+const VISUAL_LOCK = 0.1;
+/** 管の中の圧力を何点で取り出すか。 */
+const PRESSURE_POINTS = 96;
 
 type Points = ReadonlyArray<readonly [number, number]>;
 
@@ -165,6 +177,9 @@ class Voice {
   noise = 0;
   /** 無音が続いているサンプル数。 */
   quiet = 0;
+  /** 表示用: 発音から数えた振動の周期数と、次に状態を取り出す周期数。 */
+  visualPhase = 0;
+  visualNext = 0;
 
   constructor(size: number) {
     this.bore = new Float32Array(size);
@@ -185,6 +200,8 @@ class Voice {
     this.accentHold = 0;
     this.noise = 0;
     this.quiet = 0;
+    this.visualPhase = 0;
+    this.visualNext = 0;
   }
 }
 
@@ -205,6 +222,9 @@ export class FluteEngine implements InstrumentEngine {
   private dcCoef: number;
   /** 音が鳴っていない状態が続いているサンプル数。 */
   private idle = 0;
+  /** 表示用に状態を取り出すパート（null は取り出さない）と、取り出した状態。 */
+  private visualPart: number | null = null;
+  private snapshots: FluteSnapshot[] = [];
 
   constructor(sampleRate: number, tuning?: (key: number) => number) {
     this.fs = sampleRate * OVERSAMPLE;
@@ -286,6 +306,40 @@ export class FluteEngine implements InstrumentEngine {
     for (const v of this.voices) {
       if (v.active && v.kill === 0 && (part === undefined || v.part === part)) v.kill = 1;
     }
+  }
+
+  visualize(part: number | null): void {
+    this.visualPart = part;
+    this.snapshots = [];
+  }
+
+  drainSnapshots(): FluteSnapshot[] | undefined {
+    if (this.snapshots.length === 0) return undefined;
+    const snapshots = this.snapshots;
+    this.snapshots = [];
+    return snapshots;
+  }
+
+  /**
+   * いまの管の中の圧力を遅延線から求める。遅延線には、歌口から管に入って往復する波が 1 周ぶん入っている。
+   * 管の各点では、開いた端へ向かう波と、端で反転して戻る波が重なっている。
+   * 端での損失は無視している。write は次に書き込む位置、boreDelay はビブラート込みの管の遅延。
+   */
+  private capture(v: Voice, write: number, boreDelay: number, flow: number, breath: number): void {
+    const bore = v.bore;
+    const mask = this.mask;
+    const last = write - 1;
+    const read = (delay: number): number => {
+      const whole = Math.floor(delay);
+      const frac = delay - whole;
+      return bore[(last - whole) & mask] * (1 - frac) + bore[(last - whole - 1) & mask] * frac;
+    };
+    const pressure = new Float32Array(PRESSURE_POINTS);
+    for (let j = 0; j < PRESSURE_POINTS; j++) {
+      const x = (j / (PRESSURE_POINTS - 1)) * (boreDelay / 2);
+      pressure[j] = read(x) - read(boreDelay - x);
+    }
+    this.snapshots.push({ kind: "flute", part: v.part, key: v.key, pressure, jet: flow, breath, order: v.age, released: v.released });
   }
 
   private random(v: Voice): number {
@@ -379,6 +433,11 @@ export class FluteEngine implements InstrumentEngine {
     let noise = v.noise;
     let fade = v.kill > 0 ? v.kill : 1;
     let peak = 0;
+    // 表示用: 振動の周期を数えて、状態を取り出す瞬間を決める。
+    const visual = v.part === this.visualPart;
+    const visualCycles = Math.max(1, Math.round(kp.f0 / VISUAL_RATE));
+    const visualStep = visualCycles * (1 + VISUAL_SLOW / kp.f0);
+    const phaseStep = (kp.f0 * kp.bore) / fs;
 
     for (let i = 0; i < count; i++) {
       breath += (v.breathTarget - breath) * (v.released ? this.releaseCoef : v.attackCoef);
@@ -402,6 +461,7 @@ export class FluteEngine implements InstrumentEngine {
       let a = bore[(write - whole) & mask];
       const boreOut = a + (bore[(write - whole - 1) & mask] - a) * frac;
       loss = (1 - pole) * boreOut + pole * loss;
+      const dcOutBefore = dcOut;
       const reflected = loss - dcIn + dcCoef * dcOut;
       dcIn = loss;
       dcOut = reflected;
@@ -421,6 +481,15 @@ export class FluteEngine implements InstrumentEngine {
       else if (flow < -1) flow = -1;
       bore[write] = (flow + END_REFLECTION * reflected) * open;
       write = (write + 1) & mask;
+
+      if (visual) {
+        v.visualPhase += phaseStep / boreDelay;
+        if (dcOutBefore <= 0 && reflected > 0) v.visualPhase -= (v.visualPhase - Math.round(v.visualPhase)) * VISUAL_LOCK;
+        if (v.visualPhase >= v.visualNext) {
+          this.capture(v, write, boreDelay, flow, breath);
+          v.visualNext = Math.max(v.visualNext, v.visualPhase - visualStep) + visualStep;
+        }
+      }
 
       // 出力: 偶数倍音を足し、音色のローパスを通す。
       if (killStep > 0) fade = Math.max(0, fade - killStep);

@@ -20,7 +20,7 @@
  * 摩擦の非線形で高い倍音が生じるので、弦と胴は出力の 2 倍のサンプリング周波数で計算する。
  */
 
-import type { InstrumentEngine, StringSnapshot } from "../worklet/messages";
+import type { BowedSnapshot, InstrumentEngine } from "../worklet/messages";
 
 const OVERSAMPLE = 2;
 const MAX_VOICES = 16;
@@ -392,7 +392,7 @@ export class BowedEngine implements InstrumentEngine {
   private idle = 0;
   /** 表示用に弦の形を取り出すパート（null は取り出さない）と、取り出した形。 */
   private visualPart: number | null = null;
-  private snapshots: StringSnapshot[] = [];
+  private snapshots: BowedSnapshot[] = [];
   private returned = new Float32Array(64);
 
   constructor(sampleRate: number, instrument: BowedInstrumentName = "violin") {
@@ -494,7 +494,7 @@ export class BowedEngine implements InstrumentEngine {
     this.snapshots = [];
   }
 
-  drainSnapshots(): StringSnapshot[] | undefined {
+  drainSnapshots(): BowedSnapshot[] | undefined {
     if (this.snapshots.length === 0) return undefined;
     const snapshots = this.snapshots;
     this.snapshots = [];
@@ -551,7 +551,7 @@ export class BowedEngine implements InstrumentEngine {
       shape[j] = y;
     }
     for (let j = 1; j < STRING_POINTS; j++) shape[j] -= (y * j) / (STRING_POINTS - 1);
-    this.snapshots.push({ part: v.part, key: v.key, shape, released: v.released });
+    this.snapshots.push({ kind: "bowed", part: v.part, key: v.key, shape, released: v.released });
   }
 
   private random(v: Voice): number {

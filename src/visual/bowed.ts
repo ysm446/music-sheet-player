@@ -1,43 +1,16 @@
 /**
- * 楽器の動きの表示（楽譜の下のパネル）。いまは擦弦楽器の弦の動きだけ。
- * 物理モデル音源（AudioWorklet）から届いた弦の形を、楽器の弦の本数ぶん並べて描く。
- * 左端がナット、右端が駒。
+ * 擦弦楽器（バイオリン、ビオラ、チェロ、コントラバス）の弦の動きの表示。
+ * 楽器の弦の本数ぶん並べて描く。左端がナット、右端が駒。
  */
-import type { Engine } from "./player";
-import type { StringSnapshot } from "./worklet/messages";
+import type { BowedSnapshot, VisualSnapshot } from "../worklet/messages";
+import { EXPIRE_MS, LABEL_FONT, noteName, type View, type VisualColors } from "./types";
 
-/** 擦弦楽器の弦。上から高い順に、弦の名前と開放弦の音高（MIDI ノート番号）。 */
-const BOWED_STRINGS: Partial<Record<Engine, ReadonlyArray<readonly [string, number]>>> = {
-  violin: [["E", 76], ["A", 69], ["D", 62], ["G", 55]],
-  viola: [["A", 69], ["D", 62], ["G", 55], ["C", 48]],
-  cello: [["A", 57], ["D", 50], ["G", 43], ["C", 36]],
-  // 物理モデルが C1 まで鳴らすので、5 弦の楽器として描く。
-  contrabass: [["G", 43], ["D", 38], ["A", 33], ["E", 28], ["C", 24]],
-};
+/** 弦の名前と開放弦の音高（MIDI ノート番号）。上から高い順に並べる。 */
+export type BowedStrings = ReadonlyArray<readonly [string, number]>;
 
-/** 動きを表示できる音源かどうか。 */
-export function canVisualize(engine: Engine): boolean {
-  return engine in BOWED_STRINGS;
-}
-
-/** 表示の色。テーマごとに変える（src/theme.ts）。 */
-export interface VisualColors {
-  /** 弦の色（上の弦から順に）。 */
-  strings: readonly string[];
-  /** 半音ごとの線、オクターブの線、ナットと駒の線。 */
-  guide: string;
-  guideStrong: string;
-  frame: string;
-  /** パネルの背景（開放弦の輪の内側を塗る色）。 */
-  background: string;
-}
-const NOTE_NAMES = ["C", "C♯", "D", "E♭", "E", "F", "F♯", "G", "A♭", "A", "B♭", "B"];
-
-/** 弦の形が届かなくなってから、鳴り終わったとみなすまでの時間（ミリ秒）。 */
-const EXPIRE_MS = 150;
 /** 振れ幅の包絡（点線）が 1 回の描画ごとに縮む割合。 */
 const ENVELOPE_DECAY = 0.985;
-/** 弦の変位（StringSnapshot.shape の値）がこの大きさのとき、弦の間隔の半分まで振れるように描く。 */
+/** 弦の変位（BowedSnapshot.shape の値）がこの大きさのとき、弦の間隔の半分まで振れるように描く。 */
 const FULL_SCALE = 0.3;
 /** 弓を離したあとの余韻は、振れ幅がこれより小さくなったら描かない（音源の中では、聞こえない大きさでしばらく鳴り続ける）。 */
 const RELEASED_FLOOR = 0.004;
@@ -52,45 +25,24 @@ interface Sounding {
   key: number;
   /** 割り当てた弦（上から 0）。 */
   string: number;
-  snapshot: StringSnapshot;
+  snapshot: BowedSnapshot;
   seen: number;
   /** 弦の各点の、最近の振れ幅の上端と下端。 */
   upper: Float32Array;
   lower: Float32Array;
 }
 
-export class StringPanel {
-  private canvas: HTMLCanvasElement;
-  private ctx: CanvasRenderingContext2D;
-  private strings: ReadonlyArray<readonly [string, number]> = [];
+export class BowedView implements View {
+  private strings: BowedStrings;
   private sounding = new Map<number, Sounding>();
-  private colors: VisualColors = { strings: ["#888"], guide: "#ccc", guideStrong: "#aaa", frame: "#888", background: "#fff" };
 
-  setColors(colors: VisualColors): void {
-    this.colors = colors;
+  constructor(strings: BowedStrings) {
+    this.strings = strings;
   }
 
-  constructor(canvas: HTMLCanvasElement) {
-    this.canvas = canvas;
-    this.ctx = canvas.getContext("2d")!;
-    const loop = () => {
-      this.draw();
-      requestAnimationFrame(loop);
-    };
-    requestAnimationFrame(loop);
-  }
-
-  /** 表示する楽器を決める。動きを表示できない音源や null なら、何も描かない。 */
-  setInstrument(engine: Engine | null): void {
-    this.strings = (engine && BOWED_STRINGS[engine]) || [];
-    this.sounding.clear();
-  }
-
-  /** 音源から届いた弦の形を反映する。 */
-  push(snapshots: StringSnapshot[]): void {
-    if (this.strings.length === 0) return;
-    const now = performance.now();
+  push(snapshots: VisualSnapshot[], now: number): void {
     for (const snapshot of snapshots) {
+      if (snapshot.kind !== "bowed") continue;
       if (snapshot.released && !snapshot.shape.some((y) => Math.abs(y) > RELEASED_FLOOR)) {
         this.sounding.delete(snapshot.key);
         continue;
@@ -133,22 +85,8 @@ export class StringPanel {
     return chosen;
   }
 
-  private draw(): void {
-    const { canvas, ctx } = this;
-    const width = canvas.clientWidth;
-    const height = canvas.clientHeight;
-    // 折りたたんでいる間は描かない。
-    if (width === 0 || height === 0) return;
-    const ratio = window.devicePixelRatio || 1;
-    if (canvas.width !== Math.round(width * ratio) || canvas.height !== Math.round(height * ratio)) {
-      canvas.width = Math.round(width * ratio);
-      canvas.height = Math.round(height * ratio);
-    }
-    ctx.setTransform(ratio, 0, 0, ratio, 0, 0);
-    ctx.clearRect(0, 0, width, height);
+  draw(ctx: CanvasRenderingContext2D, width: number, height: number, colors: VisualColors, now: number): void {
     const count = this.strings.length;
-    if (count === 0) return;
-
     const nutX = PAD_LEFT;
     const bridgeX = width - PAD_RIGHT;
     const span = bridgeX - nutX;
@@ -161,14 +99,14 @@ export class StringPanel {
     ctx.lineWidth = 1;
     for (let semitone = 1; semitone <= 24; semitone++) {
       const x = Math.round(nutX + (1 - 2 ** (-semitone / 12)) * span) + 0.5;
-      ctx.strokeStyle = semitone % 12 === 0 ? this.colors.guideStrong : this.colors.guide;
+      ctx.strokeStyle = semitone % 12 === 0 ? colors.guideStrong : colors.guide;
       ctx.beginPath();
       ctx.moveTo(x, top);
       ctx.lineTo(x, bottom);
       ctx.stroke();
     }
     // ナットと駒
-    ctx.strokeStyle = this.colors.frame;
+    ctx.strokeStyle = colors.frame;
     for (const x of [nutX, bridgeX]) {
       ctx.beginPath();
       ctx.moveTo(Math.round(x) + 0.5, top - 4);
@@ -176,19 +114,18 @@ export class StringPanel {
       ctx.stroke();
     }
 
-    const now = performance.now();
     const byString = new Map<number, Sounding>();
     for (const note of this.sounding.values()) {
       if (now - note.seen > EXPIRE_MS) this.sounding.delete(note.key);
       else byString.set(note.string, note);
     }
 
-    ctx.font = '11px "Segoe UI", "Yu Gothic UI", sans-serif';
+    ctx.font = LABEL_FONT;
     ctx.textBaseline = "middle";
     const amplitude = (rowHeight * 0.5) / FULL_SCALE;
     for (let string = 0; string < count; string++) {
       const [name, open] = this.strings[string];
-      const color = this.colors.strings[string % this.colors.strings.length];
+      const color = colors.strings[string % colors.strings.length];
       const y0 = rowY(string);
       const note = byString.get(string);
 
@@ -253,14 +190,14 @@ export class StringPanel {
       if (note.key > open) {
         ctx.fill();
       } else {
-        ctx.fillStyle = this.colors.background;
+        ctx.fillStyle = colors.background;
         ctx.fill();
         ctx.lineWidth = 1.5;
         ctx.stroke();
         ctx.fillStyle = color;
       }
       ctx.textAlign = "center";
-      ctx.fillText(`${NOTE_NAMES[note.key % 12]}${Math.floor(note.key / 12) - 1}`, Math.max(nutX + 12, fingerX), y0 - rowHeight * 0.36);
+      ctx.fillText(noteName(note.key), Math.max(nutX + 12, fingerX), y0 - rowHeight * 0.36);
     }
   }
 }

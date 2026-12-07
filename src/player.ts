@@ -2,7 +2,7 @@ import pianoProcessorUrl from "./piano/processor.ts?worker&url";
 import bowedProcessorUrl from "./bowed/processor.ts?worker&url";
 import harpsichordProcessorUrl from "./harpsichord/processor.ts?worker&url";
 import fluteProcessorUrl from "./flute/processor.ts?worker&url";
-import type { InstrumentMessage, InstrumentOutput, StringSnapshot } from "./worklet/messages";
+import type { InstrumentMessage, InstrumentOutput, VisualSnapshot } from "./worklet/messages";
 import type { NoteEvent, Performance } from "./score";
 import { Acoustics, type Effect } from "./acoustics";
 
@@ -85,8 +85,8 @@ export class Player {
   private visualPart: number | null = null;
 
   onEnd?: () => void;
-  /** 動きを表示しているパートの音源から、弦の形が届いたとき。 */
-  onStrings?: (snapshots: StringSnapshot[]) => void;
+  /** 動きを表示しているパートの音源から、表示用の状態が届いたとき。 */
+  onVisual?: (snapshots: VisualSnapshot[]) => void;
 
   get isPlaying(): boolean {
     return this.timer !== undefined;
@@ -121,7 +121,7 @@ export class Player {
         node.port.onmessage = (event: MessageEvent<InstrumentOutput>) => {
           // 音源を切り替えた直後に、前の音源から遅れて届いたものは捨てる。
           if (this.visualPart === null || this.getEngine(this.visualPart) !== name) return;
-          if (event.data.type === "strings") this.onStrings?.(event.data.snapshots);
+          if (event.data.type === "visual") this.onVisual?.(event.data.snapshots);
         };
         this.models.set(name, node);
       }

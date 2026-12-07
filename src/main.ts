@@ -3,7 +3,7 @@ import type { ScoreFile } from "./api";
 import { Player, type Engine } from "./player";
 import { buildPerformance, type Part, type Performance, type Step } from "./score";
 import { DEFAULT_THEME, isThemeId, THEMES, type ThemeId } from "./theme";
-import { canVisualize, StringPanel } from "./visual";
+import { InstrumentPanel, visualNote as visualNoteFor } from "./visual";
 import "./style.css";
 
 function $<T extends HTMLElement>(id: string): T {
@@ -107,8 +107,8 @@ const visualSection = $<HTMLElement>("visual");
 const visualToggle = $<HTMLButtonElement>("visual-toggle");
 const visualPartSelect = $<HTMLSelectElement>("visual-part");
 const visualNote = $<HTMLSpanElement>("visual-note");
-const stringPanel = new StringPanel($<HTMLCanvasElement>("visual-canvas"));
-player.onStrings = (snapshots) => stringPanel.push(snapshots);
+const instrumentPanel = new InstrumentPanel($<HTMLCanvasElement>("visual-canvas"));
+player.onVisual = (snapshots) => instrumentPanel.push(snapshots);
 
 const VISUAL_OPEN_KEY = "visual-open";
 let visualOpen = localStorage.getItem(VISUAL_OPEN_KEY) !== "0";
@@ -120,25 +120,20 @@ function updateVisual(): void {
   visualToggle.setAttribute("aria-expanded", String(visualOpen));
   const partIndex = visualPartSelect.value === "" ? undefined : Number(visualPartSelect.value);
   const engine = partIndex === undefined ? undefined : player.getEngine(partIndex);
-  const shown = visualOpen && engine !== undefined && canVisualize(engine);
-  stringPanel.setInstrument(shown ? engine : null);
-  // 閉じている間や、表示できない音源のときは、音源からデータを送らせない。
+  const shown = visualOpen && engine !== undefined;
+  instrumentPanel.setInstrument(shown ? engine : null);
+  // 閉じている間は、音源からデータを送らせない。
   player.setVisualPart(shown ? partIndex! : null);
   visualNote.textContent =
-    partIndex === undefined
-      ? "楽譜を開くと表示されます"
-      : shown
-        ? "左がナット、右が駒。ゆっくり動いて見えるように、振動を間引いて表示しています"
-        : "この音源の動きの表示はまだありません（表示できるのはバイオリン、ビオラ、チェロ、コントラバス）";
+    engine === undefined ? "楽譜を開くと表示されます" : visualNoteFor(engine);
 }
 
-/** 表示するパートの選択肢を作り直す。動きを表示できる音源の最初のパートを選ぶ。 */
+/** 表示するパートの選択肢を作り直す。最初のパートを選ぶ。 */
 function setupVisualParts(perf: Performance): void {
   const parts = perf.parts.filter((part) => !part.isDrum);
   visualPartSelect.replaceChildren(...parts.map((part) => new Option(part.name, String(part.index))));
   visualPartSelect.disabled = parts.length === 0;
-  const first = parts.find((part) => canVisualize(player.getEngine(part.index))) ?? parts[0];
-  visualPartSelect.value = first ? String(first.index) : "";
+  visualPartSelect.value = parts[0] ? String(parts[0].index) : "";
   updateVisual();
 }
 
@@ -315,7 +310,7 @@ function applyTheme(id: ThemeId): void {
   const rules = osmd.EngravingRules;
   rules.applyDefaultColorMusic(theme.score.music);
   rules.StaffLineColor = theme.score.staffLine;
-  stringPanel.setColors(theme.visual);
+  instrumentPanel.setColors(theme.visual);
   if (performance) {
     // 五線は楽譜の配置を計算するときに色が決まるので、計算からやり直す。
     osmd.updateGraphic();

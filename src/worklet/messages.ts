@@ -6,11 +6,18 @@ export type InstrumentMessage =
   | { type: "gain"; part: number; gain: number }
   /** 鳴っている音と予約済みの音を消し、ペダルも離す。part を省くと全パート。 */
   | { type: "silence"; part?: number }
-  /** 楽器の動きの表示用に、このパートの弦の形を送り始める。null で止める。対応していない楽器は無視する。 */
+  /** 楽器の動きの表示用に、このパートの楽器の状態を送り始める。null で止める。 */
   | { type: "visualize"; part: number | null };
 
-/** 表示用に取り出した、ある瞬間の弦 1 本の状態（擦弦楽器）。AudioWorklet からメインスレッドに送る。 */
-export interface StringSnapshot {
+/**
+ * 表示用に取り出した、ある瞬間の楽器の状態。AudioWorklet からメインスレッドに送る。
+ * 振動は速すぎて見えないので、どの楽器も、周期に合わせて少しずつずらした瞬間を取り出す（ストロボ）。
+ */
+export type VisualSnapshot = BowedSnapshot | KeyboardSnapshot | FluteSnapshot;
+
+/** 擦弦楽器の弦 1 本。 */
+export interface BowedSnapshot {
+  kind: "bowed";
   part: number;
   key: number;
   /**
@@ -22,8 +29,39 @@ export interface StringSnapshot {
   released: boolean;
 }
 
+/** 鍵盤楽器（ピアノ、チェンバロ）の 1 鍵ぶんの弦。 */
+export interface KeyboardSnapshot {
+  kind: "keyboard";
+  part: number;
+  key: number;
+  /** 弦ごとの変位。鍵盤側の端（先頭）から駒（末尾）まで等間隔に並べた点。両端は 0。 */
+  shapes: Float32Array[];
+  /** 打弦・撥弦のたびに変わる番号（ハンマーや爪の動きを描くきっかけに使う）。 */
+  strike: number;
+  /** ハンマーが打つ位置・爪がはじく位置（鍵盤側の端から。弦長に対する比）。 */
+  position: number;
+  /** 離鍵済みか。 */
+  released: boolean;
+}
+
+/** フルートの管。 */
+export interface FluteSnapshot {
+  kind: "flute";
+  part: number;
+  key: number;
+  /** 管の中の圧力。歌口（先頭）から管の開いた端（末尾）まで等間隔に並べた点。 */
+  pressure: Float32Array;
+  /** 歌口の縁での息の流れの振れ（-1〜1。管の内側と外側のどちらへ向いているか）。 */
+  jet: number;
+  /** 息の圧力（0〜約 1.25）。 */
+  breath: number;
+  /** 吹き始めるたびに増える番号（新しい音ほど大きい）。 */
+  order: number;
+  released: boolean;
+}
+
 /** AudioWorklet からメインスレッドに送るメッセージ。 */
-export type InstrumentOutput = { type: "strings"; snapshots: StringSnapshot[] };
+export type InstrumentOutput = { type: "visual"; snapshots: VisualSnapshot[] };
 
 /** 物理モデル音源の DSP 本体が満たすインターフェース。Web Audio に依存しない。 */
 export interface InstrumentEngine {
@@ -35,8 +73,8 @@ export interface InstrumentEngine {
   silence(part?: number): void;
   /** outL / outR の [start, end) に出力を書き込む。 */
   process(outL: Float32Array, outR: Float32Array, start: number, end: number): void;
-  /** 表示用の弦の形を取り出すパートを決める（null で止める）。表示に対応した楽器だけが持つ。 */
-  visualize?(part: number | null): void;
-  /** 前回の呼び出しのあとに取り出した弦の形を返す（なければ undefined）。 */
-  drainSnapshots?(): StringSnapshot[] | undefined;
+  /** 表示用の状態を取り出すパートを決める（null で止める）。 */
+  visualize(part: number | null): void;
+  /** 前回の呼び出しのあとに取り出した表示用の状態を返す（なければ undefined）。 */
+  drainSnapshots(): VisualSnapshot[] | undefined;
 }

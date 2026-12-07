@@ -62,7 +62,7 @@ export function registerInstrument(name: string, createEngine: (sampleRate: numb
           this.engine.silence(message.part);
           break;
         case "visualize":
-          this.engine.visualize?.(message.part);
+          this.engine.visualize(message.part);
           break;
       }
     }
@@ -85,8 +85,8 @@ export function registerInstrument(name: string, createEngine: (sampleRate: numb
         this.engine.process(left, right, pos, next);
         pos = next;
       }
-      const snapshots = this.engine.drainSnapshots?.();
-      if (snapshots) this.port.postMessage({ type: "strings", snapshots } satisfies InstrumentOutput);
+      const snapshots = this.engine.drainSnapshots();
+      if (snapshots) this.port.postMessage({ type: "visual", snapshots } satisfies InstrumentOutput);
       return true;
     }
   }
