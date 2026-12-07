@@ -1,4 +1,4 @@
-import { OpenSheetMusicDisplay } from "opensheetmusicdisplay";
+import { OpenSheetMusicDisplay, PointF2D } from "opensheetmusicdisplay";
 import type { ScoreFile } from "./api";
 import { Player, type Engine } from "./player";
 import { buildPerformance, type Part, type Performance, type Step } from "./score";
@@ -98,6 +98,7 @@ function updateButtons(): void {
 const ENGINE_LABELS: Record<Engine, string> = {
   soundfont: "SoundFont",
   piano: "ピアノ（物理モデル）",
+  violin: "バイオリン（物理モデル）",
 };
 
 /** 音源の選択は楽譜のファイル名とパートごとに覚えておく。 */
@@ -105,14 +106,20 @@ function engineKey(scoreName: string, partIndex: number): string {
   return `engine:${scoreName}:${partIndex}`;
 }
 
-/** General MIDI でピアノ系の音色（プログラム 0〜7）のパートは、選択がなければ物理モデルで鳴らす。 */
+/** General MIDI のバイオリンとフィドルのプログラム番号。 */
+const VIOLIN_PROGRAMS = [40, 110];
+
+/** 物理モデルのある楽器（ピアノ系の音色 0〜7、バイオリン）のパートは、選択がなければ物理モデルで鳴らす。 */
 function defaultEngine(part: Part): Engine {
-  return !part.isDrum && part.program < 8 ? "piano" : "soundfont";
+  if (part.isDrum) return "soundfont";
+  if (part.program < 8) return "piano";
+  if (VIOLIN_PROGRAMS.includes(part.program)) return "violin";
+  return "soundfont";
 }
 
 function savedEngine(scoreName: string, part: Part): Engine {
   const saved = localStorage.getItem(engineKey(scoreName, part.index));
-  return saved === "piano" || saved === "soundfont" ? saved : defaultEngine(part);
+  return saved !== null && saved in ENGINE_LABELS ? (saved as Engine) : defaultEngine(part);
 }
 
 function renderParts(perf: Performance, scoreName: string): void {
@@ -247,8 +254,37 @@ seekInput.addEventListener("input", () => {
 });
 seekInput.addEventListener("change", () => {
   seeking = false;
-  player.seek(Number(seekInput.value));
-  updateButtons();
+  void player.seek(Number(seekInput.value)).then(updateButtons);
+});
+
+// ---- 楽譜のクリックで再生位置を移動 ----
+
+/**
+ * クリックした場所に最も近い音符・休符の位置へ再生位置を移す。
+ * 反復で同じ箇所を何度も通る場合は、いまの再生位置に最も近い回を選ぶ。
+ */
+/** 五線の上下どこまでのクリックを受け付けるか（OSMD の単位。五線の線の間隔が 1）。 */
+const CLICK_MARGIN = 8;
+
+scoreEl.addEventListener("click", (event) => {
+  if (!performance || !osmd.GraphicSheet) return;
+  const sheet = osmd.GraphicSheet;
+  const position = sheet.svgToOsmd(sheet.domToSvg(new PointF2D(event.clientX, event.clientY)));
+  const entry = sheet.GetNearestStaffEntry(position);
+  const sourceTime = entry?.getAbsoluteTimestamp()?.RealValue;
+  if (!entry || sourceTime === undefined) return;
+  // タイトルや余白など、五線から縦に離れた場所のクリックは無視する（五線の高さは 4）。
+  const staffTop = entry.PositionAndShape.AbsolutePosition.y;
+  if (position.y < staffTop - CLICK_MARGIN || position.y > staffTop + 4 + CLICK_MARGIN) return;
+
+  const current = player.position;
+  let target: Step | undefined;
+  for (const step of performance.steps) {
+    if (Math.abs(step.sourceTime - sourceTime) > 1e-6) continue;
+    if (!target || Math.abs(step.time - current) < Math.abs(target.time - current)) target = step;
+  }
+  if (!target) return;
+  void player.seek(target.time).then(updateButtons);
 });
 
 // ---- テンポ（BPM） ----
@@ -303,7 +339,7 @@ function stepAt(seconds: number): Step {
       hi = mid - 1;
     }
   }
-  return steps[found] ?? { time: 0, enrolledTime: 0, bpm: baseBpm };
+  return steps[found] ?? { time: 0, enrolledTime: 0, sourceTime: 0, bpm: baseBpm };
 }
 
 function syncCursor(seconds: number): void {

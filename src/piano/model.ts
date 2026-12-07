@@ -18,6 +18,8 @@
  * - 響板: 短い遅延ネットワーク（FDN）で胴鳴りを付ける。ハンマーの打撃音も響板に入れる。
  */
 
+import type { InstrumentEngine } from "../worklet/messages";
+
 const MAX_VOICES = 48;
 const MAX_STRINGS = 3;
 const MAX_DISPERSION = 16;
@@ -594,7 +596,7 @@ class Resonance {
   }
 }
 
-export class PianoEngine {
+export class PianoEngine implements InstrumentEngine {
   private fs: number;
   private voices: Voice[] = [];
   private params = new Map<number, KeyParams>();

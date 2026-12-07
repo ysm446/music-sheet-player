@@ -30,6 +30,8 @@ export interface Part {
 export interface Step {
   time: number;
   enrolledTime: number;
+  /** 楽譜上の位置（反復展開前の絶対タイムスタンプ、全音符単位）。反復で同じ箇所を通ると同じ値になる。 */
+  sourceTime: number;
   /** この位置での楽譜上のテンポ（4 分音符 = 1 拍の BPM）。 */
   bpm: number;
 }
@@ -116,7 +118,7 @@ export function buildPerformance(osmd: OpenSheetMusicDisplay): Performance {
     const continuous = !!prevStep && Math.abs(source - (prevStep.source + elapsed)) < 1e-6;
     prevStep = { source, seconds, secondsPerWhole, continuous };
 
-    steps.push({ time: seconds, enrolledTime: timestamp, bpm });
+    steps.push({ time: seconds, enrolledTime: timestamp, sourceTime: source, bpm });
 
     for (const voiceEntry of it.CurrentVoiceEntries) {
       if (voiceEntry.IsGrace) continue;

@@ -158,6 +158,10 @@ body {
   background: #fff;
 }
 
+#score {
+  cursor: pointer;
+}
+
 .message {
   padding: 24px;
   color: #555;

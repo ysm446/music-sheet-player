@@ -1,11 +1,19 @@
 import { WorkletSynthesizer } from "spessasynth_lib";
 import processorUrl from "spessasynth_lib/dist/spessasynth_processor.min.js?url";
-import type { PianoMessage } from "./piano/messages";
 import pianoProcessorUrl from "./piano/processor.ts?worker&url";
+import violinProcessorUrl from "./violin/processor.ts?worker&url";
+import type { InstrumentMessage } from "./worklet/messages";
 import type { Performance } from "./score";
 
-/** パートを鳴らす音源。soundfont はサンプル音源、piano はピアノの物理モデル。 */
-export type Engine = "soundfont" | "piano";
+/** 物理モデル音源の種類と、その AudioWorklet。 */
+const MODELS = {
+  piano: { url: pianoProcessorUrl, processor: "piano-processor" },
+  violin: { url: violinProcessorUrl, processor: "violin-processor" },
+} as const;
+export type ModelEngine = keyof typeof MODELS;
+
+/** パートを鳴らす音源。soundfont はサンプル音源、それ以外は物理モデル。 */
+export type Engine = "soundfont" | ModelEngine;
 
 type Controller = Parameters<WorkletSynthesizer["controllerChange"]>[1];
 const CC_VOLUME = 7 as Controller;
@@ -40,7 +48,7 @@ export class Player {
   private ctx?: AudioContext;
   private ctxReady?: Promise<AudioContext>;
   private synth?: WorkletSynthesizer;
-  private piano?: AudioWorkletNode;
+  private models = new Map<ModelEngine, AudioWorkletNode>();
   /** パートごとの音源。指定のないパートは SoundFont。 */
   private engines = new Map<number, Engine>();
   /** いまペダルを踏んでいるパート（予約済みのイベントまで含めた状態）。 */
@@ -62,7 +70,7 @@ export class Player {
   }
 
   get isReady(): boolean {
-    return !!this.synth || !!this.piano;
+    return !!this.synth || this.models.size > 0;
   }
 
   /** 曲頭からの現在位置（秒、テンポ 100% 換算）。 */
@@ -80,19 +88,26 @@ export class Player {
     this.ctxReady ??= (async () => {
       const ctx = new AudioContext();
       await ctx.audioWorklet.addModule(processorUrl);
-      await ctx.audioWorklet.addModule(pianoProcessorUrl);
-      const piano = new AudioWorkletNode(ctx, "piano-processor", { numberOfInputs: 0, outputChannelCount: [2] });
-      piano.connect(ctx.destination);
+      for (const name of Object.keys(MODELS) as ModelEngine[]) {
+        await ctx.audioWorklet.addModule(MODELS[name].url);
+        const node = new AudioWorkletNode(ctx, MODELS[name].processor, { numberOfInputs: 0, outputChannelCount: [2] });
+        node.connect(ctx.destination);
+        this.models.set(name, node);
+      }
       this.ctx = ctx;
-      this.piano = piano;
       if (this.performance) this.applyParts();
       return ctx;
     })();
     return this.ctxReady;
   }
 
-  private postPiano(message: PianoMessage): void {
-    this.piano?.port.postMessage(message);
+  private post(engine: ModelEngine, message: InstrumentMessage): void {
+    this.models.get(engine)?.port.postMessage(message);
+  }
+
+  /** すべての物理モデル音源に送る。 */
+  private postAll(message: InstrumentMessage): void {
+    for (const node of this.models.values()) node.port.postMessage(message);
   }
 
   async loadSoundFont(data: Uint8Array): Promise<void> {
@@ -134,10 +149,11 @@ export class Player {
   /** パートの音源を切り替える。再生中でも切り替えられる。 */
   setEngine(partIndex: number, engine: Engine): void {
     const part = this.performance?.parts[partIndex];
-    if (!part || part.isDrum || this.getEngine(partIndex) === engine) return;
+    const previous = this.getEngine(partIndex);
+    if (!part || part.isDrum || previous === engine) return;
     this.engines.set(partIndex, engine);
     // 切り替え前の音源で鳴っている音・予約済みの音を消し、ペダルも離す。
-    if (engine === "piano") {
+    if (previous === "soundfont") {
       if (this.synth && this.ctx) {
         const after = { time: this.ctx.currentTime + LOOKAHEAD + 0.02 };
         this.synth.controllerChange(part.channel, CC_SUSTAIN, 0, after);
@@ -145,7 +161,7 @@ export class Player {
         this.synth.controllerChange(part.channel, CC_ALL_SOUND_OFF, 0, after);
       }
     } else {
-      this.postPiano({ type: "silence", part: partIndex });
+      this.post(previous, { type: "silence", part: partIndex });
     }
     // 再生中なら、いまのペダルの状態を新しい音源に伝える。
     if (this.isPlaying && this.ctx && this.pedalDown.has(partIndex)) {
@@ -158,8 +174,9 @@ export class Player {
     if (!part || part.isDrum) return;
     if (down) this.pedalDown.add(partIndex);
     else this.pedalDown.delete(partIndex);
-    if (this.getEngine(partIndex) === "piano") {
-      this.postPiano({ type: "pedal", down, part: partIndex, time });
+    const engine = this.getEngine(partIndex);
+    if (engine !== "soundfont") {
+      this.post(engine, { type: "pedal", down, part: partIndex, time });
     } else {
       this.synth?.controllerChange(part.channel, CC_SUSTAIN, down ? 127 : 0, { time });
     }
@@ -172,7 +189,7 @@ export class Player {
       if (part.isDrum) continue;
       const volume = Math.min(1, part.volume);
       // MIDI の音量（CC7）は振幅が値の 2 乗に比例するので、物理モデルも同じ曲線にする。
-      this.postPiano({ type: "gain", part: part.index, gain: volume * volume });
+      this.postAll({ type: "gain", part: part.index, gain: volume * volume });
       this.synth?.programChange(part.channel, part.program);
       this.synth?.controllerChange(part.channel, CC_VOLUME, Math.round(volume * 127));
     }
@@ -205,11 +222,12 @@ export class Player {
     this.pausedAt = 0;
   }
 
-  seek(seconds: number): void {
+  /** 再生位置を移す。再生中だった場合は、移した先から再生を再開してから完了する。 */
+  async seek(seconds: number): Promise<void> {
     const wasPlaying = this.isPlaying;
     this.halt();
     this.pausedAt = Math.max(0, seconds);
-    if (wasPlaying) void this.play();
+    if (wasPlaying) await this.play();
   }
 
   /** テンポ倍率（1 = 楽譜どおり）。再生中でも途切れずに切り替える。 */
@@ -235,7 +253,7 @@ export class Player {
     }
     const synth = this.synth;
     const ctx = this.ctx;
-    this.postPiano({ type: "silence" });
+    this.postAll({ type: "silence" });
     this.pedalDown.clear();
     if (!synth || !ctx) return;
     synth.stopAll(true);
@@ -263,8 +281,9 @@ export class Player {
         continue;
       }
       if (e.on && this.muted.has(e.partIndex)) continue;
-      if (!part.isDrum && this.getEngine(e.partIndex) === "piano") {
-        this.postPiano({ type: "note", on: e.on, part: e.partIndex, key: e.key, velocity: e.velocity, time: at.time });
+      const engine = part.isDrum ? "soundfont" : this.getEngine(e.partIndex);
+      if (engine !== "soundfont") {
+        this.post(engine, { type: "note", on: e.on, part: e.partIndex, key: e.key, velocity: e.velocity, time: at.time });
       } else if (e.on) {
         synth?.noteOn(part.channel, e.key, e.velocity, at);
       } else {

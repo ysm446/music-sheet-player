@@ -1,0 +1,566 @@
+/**
+ * バイオリンの物理モデル音源（DSP 本体）。
+ *
+ * Web Audio に依存しない。AudioWorklet（processor.ts）から使うほか、Node で単体で動かして検証できる。
+ * Node の型除去でそのまま実行できるよう、enum やコンストラクター引数プロパティは使わない。
+ *
+ * モデルの構成:
+ * - 弦: デジタルウェーブガイド。弓の位置で 2 つに分け、弓〜駒と弓〜ナット（指）を往復する波を遅延線で表す。
+ * - 弓: 弓と弦の摩擦を毎サンプル解く。摩擦は「弦が弓に貼りつく（スティック）」と「滑る（スリップ）」を
+ *   行き来し、滑り速度が大きいほど摩擦が小さくなる。これにより弦がのこぎり波状に振動する（ヘルムホルツ運動）。
+ *   2 つの状態のどちらも成り立つ場合は、いまの状態を保つ（フリードランダーの規則）。
+ * - 音色と強弱: 実際の弦では、弓の圧力が弱いほど振動の角が丸くなり、音が柔らかくなる。
+ *   このモデルの摩擦は切り替わりが常に鋭く、圧力や弦の損失を変えても音色がほとんど変わらない
+ *   （毎周期、摩擦が角を鋭くし直す）。そこで、駒から胴に伝わる力にローパスをかけ、
+ *   その遮断周波数を弾く強さに連動させて、弱い音ほど柔らかくしている。
+ * - ビブラート: 指で弦長を揺らす。鳴り始めてしばらくしてからかかる。胴の共鳴を通ることで音量と音色も揺れる。
+ * - 胴: 共鳴（空気の共鳴、表板・裏板の共鳴、駒の山）を並列の共振フィルターで表す。
+ *
+ * 摩擦の非線形で高い倍音が生じるので、弦と胴は出力の 2 倍のサンプリング周波数で計算する。
+ */
+
+import type { InstrumentEngine } from "../worklet/messages";
+
+const OVERSAMPLE = 2;
+const MAX_VOICES = 16;
+const BLOCK = 128;
+/**
+ * 発音できる範囲。バイオリンの最低音は G3（55）だが、C3（48）までは同じモデルで安定して鳴る。
+ * それより低い音は振動が安定しないので鳴らさない。
+ */
+const MIN_KEY = 48;
+const MAX_KEY = 108;
+
+/** 弦長に対する弓の位置（駒から）。 */
+const BOW_POSITION = 0.11;
+/** 静止摩擦係数と動摩擦係数、摩擦が下がり始める滑り速度（m/s）。 */
+const MU_STATIC = 0.8;
+const MU_DYNAMIC = 0.3;
+const SLIP_VELOCITY = 0.05;
+
+/** 弓の速さ・圧力が変わる速さ（秒）。 */
+const FORCE_TIME = 0.012;
+const RELEASE_TIME = 0.03;
+/** 離鍵してから弓を弦から離すまでの時間（秒）。この間、止まった弓が弦の振動を抑える。 */
+const LIFT_DELAY = 0.07;
+
+const VIBRATO_RATE = 5.7;
+/** ビブラートの深さ（周波数の比）。0.006 で約 ±10 セント。 */
+const VIBRATO_DEPTH = 0.006;
+const VIBRATO_DELAY = 0.2;
+const VIBRATO_RAMP = 0.35;
+/** 弓の速さに混ぜる揺らぎ（弓の毛のざらつき）。 */
+const BOW_NOISE = 0.04;
+
+const SILENCE = 1e-5;
+const KILL_SECONDS = 0.015;
+const OUTPUT_GAIN = 0.13;
+
+type Points = ReadonlyArray<readonly [number, number]>;
+
+/** 折れ線補間。範囲外は端の値にする。 */
+function interp(x: number, points: Points): number {
+  if (x <= points[0][0]) return points[0][1];
+  for (let i = 1; i < points.length; i++) {
+    if (x <= points[i][0]) {
+      const [x0, y0] = points[i - 1];
+      const [x1, y1] = points[i];
+      return y0 + ((y1 - y0) * (x - x0)) / (x1 - x0);
+    }
+  }
+  return points[points.length - 1][1];
+}
+
+/** 1 次ローパス (1 - p) / (1 - p z^-1) の、角周波数 w での位相遅延（サンプル）と振幅。 */
+function lowpassDelay(p: number, w: number): number {
+  return Math.atan2(p * Math.sin(w), 1 - p * Math.cos(w)) / w;
+}
+function lowpassGain(p: number, w: number): number {
+  return (1 - p) / Math.sqrt(1 - 2 * p * Math.cos(w) + p * p);
+}
+
+/**
+ * 胴の共鳴: [周波数 Hz, Q, 強さ, 左右の位置 -1〜1]。
+ * 275 Hz 付近が f 字孔の空気の共鳴、450〜550 Hz が表板・裏板の主な共鳴、2〜3 kHz が駒の山。
+ * 値は一般的なバイオリンの特性を目安に置いたもの。
+ */
+const BODY_MODES: ReadonlyArray<readonly [number, number, number, number]> = [
+  [275, 12, 0.7, -0.2],
+  [405, 20, 0.4, 0.3],
+  [460, 28, 0.9, 0.4],
+  [550, 28, 1.0, -0.4],
+  [690, 18, 0.5, 0.5],
+  [820, 16, 0.6, -0.5],
+  [980, 14, 0.6, 0.2],
+  [1200, 10, 0.7, -0.3],
+  [1550, 8, 0.7, 0.5],
+  [2000, 5, 0.9, -0.5],
+  [2550, 4, 1.1, 0.3],
+  [3200, 5, 0.9, -0.2],
+  [4100, 5, 0.55, 0.4],
+  [5500, 4, 0.3, 0],
+];
+
+class Body {
+  private count = BODY_MODES.length;
+  private b0 = new Float64Array(this.count);
+  private a1 = new Float64Array(this.count);
+  private a2 = new Float64Array(this.count);
+  private gainL = new Float64Array(this.count);
+  private gainR = new Float64Array(this.count);
+  private x1 = 0;
+  private x2 = 0;
+  private y1 = new Float64Array(this.count);
+  private y2 = new Float64Array(this.count);
+
+  constructor(fs: number) {
+    BODY_MODES.forEach(([freq, q, gain, pan], i) => {
+      const w = (2 * Math.PI * freq) / fs;
+      const alpha = Math.sin(w) / (2 * q);
+      // 共振の頂点で振幅 1 になる帯域通過フィルター
+      this.b0[i] = alpha / (1 + alpha);
+      this.a1[i] = (-2 * Math.cos(w)) / (1 + alpha);
+      this.a2[i] = (1 - alpha) / (1 + alpha);
+      // 隣り合う共鳴の符号を変えて、間の周波数が打ち消し合って深い谷になるのを避ける。
+      const sign = i % 2 === 0 ? 1 : -1;
+      const angle = ((pan * 0.5 + 0.5) * Math.PI) / 2;
+      this.gainL[i] = sign * gain * Math.cos(angle);
+      this.gainR[i] = sign * gain * Math.sin(angle);
+    });
+  }
+
+  process(input: Float32Array, outL: Float32Array, outR: Float32Array, count: number): void {
+    const { b0, a1, a2, gainL, gainR, y1, y2 } = this;
+    let x1 = this.x1;
+    let x2 = this.x2;
+    for (let i = 0; i < count; i++) {
+      // 1e-18 は、無音時に非正規化数で遅くなるのを防ぐため。
+      const x = input[i] + 1e-18;
+      const diff = x - x2;
+      let l = 0;
+      let r = 0;
+      for (let m = 0; m < this.count; m++) {
+        const y = b0[m] * diff - a1[m] * y1[m] - a2[m] * y2[m];
+        y2[m] = y1[m];
+        y1[m] = y;
+        l += y * gainL[m];
+        r += y * gainR[m];
+      }
+      x2 = x1;
+      x1 = x;
+      outL[i] = l;
+      outR[i] = r;
+    }
+    this.x1 = x1;
+    this.x2 = x2;
+  }
+}
+
+/** 鍵ごとの弦の設定。 */
+export interface StringParams {
+  f0: number;
+  /** 弓〜駒を往復する遅延（サンプル、整数）。 */
+  bridgeDelay: number;
+  /** 弓〜ナット（指）を往復する遅延（サンプル、小数）。 */
+  nutDelay: number;
+  /** 駒での反射の損失フィルター y = b0 x + p y1（ゲイン込み）。 */
+  lossB0: number;
+  lossP: number;
+  outGain: number;
+}
+
+export function computeStringParams(key: number, fs: number): StringParams {
+  const f0 = 440 * 2 ** ((key - 69) / 12);
+  const w = (2 * Math.PI * f0) / fs;
+  // 高い弦ほど高域の損失が少ない（E 線は明るい）。
+  const cutoff = interp(key, [[55, 5500], [76, 9000], [100, 12000]]);
+  const lossP = Math.exp((-2 * Math.PI * cutoff) / fs);
+  // 開放弦の G3 は長く、指で押さえた音は短く響く。
+  const t60 = key <= 55 ? 3 : interp(key, [[56, 1.5], [88, 0.8]]);
+  const loopGain = Math.min(0.999, 10 ** (-3 / (t60 * f0)) / lowpassGain(lossP, w));
+
+  const period = fs / f0;
+  const bridgeDelay = Math.max(1, Math.round(BOW_POSITION * period));
+  const nutDelay = Math.max(2, period - bridgeDelay - lowpassDelay(lossP, w));
+  return {
+    f0,
+    bridgeDelay,
+    nutDelay,
+    lossB0: loopGain * (1 - lossP),
+    lossP,
+    outGain: interp(key, OUT_GAIN_TILT),
+  };
+}
+
+/** 音域ごとの音量バランスの補正（出力を測って調整した値）。 */
+const OUT_GAIN_TILT: Points = [[55, 1.5], [60, 1], [84, 1], [100, 0.8]];
+
+/**
+ * 弾く強さによる音色。駒から胴に伝わる力にかけるローパス（2 段）の遮断周波数（Hz）。
+ * 基音まで削らないよう、基音の 2.5 倍より下にはしない。
+ */
+export function toneCutoff(velocity: number, f0: number): number {
+  const v = Math.min(127, Math.max(1, velocity)) / 127;
+  return Math.max(900 * 2 ** (3.5 * v), 2.5 * f0);
+}
+
+/** MIDI ベロシティ（1〜127）を弓の速さ（m/s）にする。 */
+export function bowVelocity(velocity: number): number {
+  const v = Math.min(127, Math.max(1, velocity)) / 127;
+  return 0.04 + 0.6 * v ** 1.6;
+}
+
+/**
+ * 弓の圧力（F / 2Z、速度の単位）。弓の速さに比例させる。
+ * 比が小さすぎると振動が安定せず、大きすぎると音程が下がって潰れた音になるので、
+ * 安定して鳴る範囲に収める。低い音は強めにしないと安定せず、高い音は音程が下がりやすいので弱める。
+ */
+export function bowForce(velocity: number, key: number): number {
+  const v = Math.min(127, Math.max(1, velocity)) / 127;
+  const ratio = (BOW_FORCE_RATIO[0] + BOW_FORCE_RATIO[1] * v) * interp(key, [[55, 1.5], [64, 1], [76, 1], [100, 0.6]]);
+  return bowVelocity(velocity) * ratio + BOW_FORCE_OFFSET;
+}
+const BOW_FORCE_RATIO = [3.5, 1.5];
+const BOW_FORCE_OFFSET = 0.03;
+
+class Voice {
+  active = false;
+  part = 0;
+  key = 0;
+  released = false;
+  /** 0 より大きい間は強制的に消音中（1 → 0 に下がる）。 */
+  kill = 0;
+  age = 0;
+  sp!: StringParams;
+  nut: Float32Array;
+  bridge: Float32Array;
+  write = 0;
+  loss = 0;
+  /** 音色のローパス（2 段）の係数と状態。 */
+  toneCoef = 1;
+  tone1 = 0;
+  tone2 = 0;
+  stuck = true;
+  bowVel = 0;
+  bowVelTarget = 0;
+  force = 0;
+  forceTarget = 0;
+  attackCoef = 0;
+  /** 離鍵してから弓を離すまでの残りサンプル数。 */
+  lift = 0;
+  /** 発音からのサンプル数（ビブラートの開始に使う）。 */
+  elapsed = 0;
+  vibratoPhase = 0;
+  vibratoRate = 0;
+  noise = 0;
+  seed = 1;
+  quiet = 0;
+
+  constructor(size: number) {
+    this.nut = new Float32Array(size);
+    this.bridge = new Float32Array(size);
+  }
+
+  reset(): void {
+    this.nut.fill(0);
+    this.bridge.fill(0);
+    this.write = 0;
+    this.loss = 0;
+    this.tone1 = 0;
+    this.tone2 = 0;
+    this.stuck = true;
+    this.bowVel = 0;
+    this.force = 0;
+    this.noise = 0;
+    this.quiet = 0;
+  }
+}
+
+export class ViolinEngine implements InstrumentEngine {
+  /** 内部のサンプリング周波数（出力の 2 倍）。 */
+  private fs: number;
+  private voices: Voice[] = [];
+  private params = new Map<number, StringParams>();
+  private partGain = new Map<number, number>();
+  private mask: number;
+  private clock = 0;
+  private forceCoef: number;
+  private releaseCoef: number;
+
+  private bus = new Float32Array(BLOCK * OVERSAMPLE);
+  private bodyL = new Float32Array(BLOCK * OVERSAMPLE);
+  private bodyR = new Float32Array(BLOCK * OVERSAMPLE);
+  private body: Body;
+  /** 2 倍の周波数から出力の周波数に落とすフィルターの履歴（左右）。 */
+  private historyL = new Float64Array(DECIMATION.length);
+  private historyR = new Float64Array(DECIMATION.length);
+
+  constructor(sampleRate: number) {
+    this.fs = sampleRate * OVERSAMPLE;
+    const lowest = 440 * 2 ** ((MIN_KEY - 69) / 12);
+    let size = 1024;
+    while (size < (this.fs / lowest) * 1.05 + 8) size *= 2;
+    this.mask = size - 1;
+    for (let i = 0; i < MAX_VOICES; i++) this.voices.push(new Voice(size));
+    this.body = new Body(this.fs);
+    this.forceCoef = 1 - Math.exp(-1 / (FORCE_TIME * this.fs));
+    this.releaseCoef = 1 - Math.exp(-1 / (RELEASE_TIME * this.fs));
+    for (let key = MIN_KEY; key <= MAX_KEY; key++) this.params.set(key, computeStringParams(key, this.fs));
+  }
+
+  get activeVoices(): number {
+    let count = 0;
+    for (const v of this.voices) if (v.active) count++;
+    return count;
+  }
+
+  setPartGain(part: number, gain: number): void {
+    this.partGain.set(part, gain);
+  }
+
+  /** バイオリンにペダルはない。 */
+  setPedal(): void {}
+
+  noteOn(part: number, key: number, velocity: number): void {
+    const sp = this.params.get(key);
+    if (!sp) return;
+    if (velocity <= 0) {
+      this.noteOff(part, key);
+      return;
+    }
+    // 鳴っている弦を弾き直す場合は、弦の振動を残したまま弓を動かし直す。
+    let voice = this.voices.find((v) => v.active && v.kill === 0 && v.part === part && v.key === key);
+    if (!voice) {
+      voice = this.allocate();
+      voice.reset();
+      voice.active = true;
+      voice.part = part;
+      voice.key = key;
+      voice.seed = (this.clock * 2654435761 + key * 97 + 1) >>> 0 || 1;
+    }
+    voice.sp = sp;
+    voice.toneCoef = 1 - Math.exp((-2 * Math.PI * toneCutoff(velocity, sp.f0)) / this.fs);
+    voice.released = false;
+    voice.kill = 0;
+    voice.quiet = 0;
+    voice.lift = 0;
+    voice.elapsed = 0;
+    voice.age = this.clock++;
+    voice.bowVelTarget = bowVelocity(velocity);
+    voice.forceTarget = bowForce(velocity, key);
+    // 弱い音ほど、弓をゆっくり動かし始める。
+    const attack = interp(velocity, [[20, 0.07], [127, 0.025]]);
+    voice.attackCoef = 1 - Math.exp(-1 / (attack * this.fs));
+    // ビブラートの速さと始まりの位相は、音ごとに少し変える。
+    voice.vibratoRate = VIBRATO_RATE * (0.94 + 0.12 * this.random(voice));
+    voice.vibratoPhase = 0;
+  }
+
+  noteOff(part: number, key: number): void {
+    for (const v of this.voices) {
+      if (v.active && !v.released && v.part === part && v.key === key) {
+        v.released = true;
+        // 弓を止め、少ししてから弦から離す。
+        v.bowVelTarget = 0;
+        v.lift = Math.round(LIFT_DELAY * this.fs);
+      }
+    }
+  }
+
+  silence(part?: number): void {
+    for (const v of this.voices) {
+      if (v.active && v.kill === 0 && (part === undefined || v.part === part)) v.kill = 1;
+    }
+  }
+
+  private random(v: Voice): number {
+    // xorshift32
+    let s = v.seed;
+    s ^= s << 13;
+    s ^= s >>> 17;
+    s ^= s << 5;
+    v.seed = s >>> 0;
+    return v.seed / 4294967296;
+  }
+
+  private allocate(): Voice {
+    let best: Voice | undefined;
+    let bestScore = Infinity;
+    for (const v of this.voices) {
+      if (!v.active) return v;
+      // 消音中、離鍵済み、古いものの順に譲る。
+      const score = (v.kill > 0 ? 0 : v.released ? 1 : 2) + v.age * 1e-9;
+      if (score < bestScore) {
+        bestScore = score;
+        best = v;
+      }
+    }
+    return best!;
+  }
+
+  process(outL: Float32Array, outR: Float32Array, start: number, end: number): void {
+    for (let offset = start; offset < end; offset += BLOCK) {
+      this.processBlock(outL, outR, offset, Math.min(BLOCK, end - offset));
+    }
+  }
+
+  private processBlock(outL: Float32Array, outR: Float32Array, offset: number, count: number): void {
+    const inner = count * OVERSAMPLE;
+    const { bus, bodyL, bodyR, historyL, historyR } = this;
+    bus.fill(0, 0, inner);
+    for (const v of this.voices) if (v.active) this.renderVoice(v, inner);
+    this.body.process(bus, bodyL, bodyR, inner);
+
+    // 半分の帯域に絞ってから 1 つおきに取り出す。
+    const taps = DECIMATION.length;
+    for (let i = 0; i < count; i++) {
+      for (let k = 0; k < OVERSAMPLE; k++) {
+        for (let t = taps - 1; t > 0; t--) {
+          historyL[t] = historyL[t - 1];
+          historyR[t] = historyR[t - 1];
+        }
+        historyL[0] = bodyL[i * OVERSAMPLE + k];
+        historyR[0] = bodyR[i * OVERSAMPLE + k];
+      }
+      let l = 0;
+      let r = 0;
+      for (let t = 0; t < taps; t++) {
+        l += historyL[t] * DECIMATION[t];
+        r += historyR[t] * DECIMATION[t];
+      }
+      outL[offset + i] = l * OUTPUT_GAIN;
+      outR[offset + i] = r * OUTPUT_GAIN;
+    }
+  }
+
+  private renderVoice(v: Voice, count: number): void {
+    const sp = v.sp;
+    const mask = this.mask;
+    const { nut, bridge } = v;
+    const bridgeDelay = sp.bridgeDelay;
+    const b0 = sp.lossB0;
+    const p = sp.lossP;
+    const fs = this.fs;
+    const vibratoStep = (2 * Math.PI * v.vibratoRate) / fs;
+    const vibratoStart = VIBRATO_DELAY * fs;
+    const vibratoRamp = VIBRATO_RAMP * fs;
+    const killStep = v.kill > 0 ? 1 / (KILL_SECONDS * fs) : 0;
+    const gain = sp.outGain * (this.partGain.get(v.part) ?? 1);
+    const bus = this.bus;
+
+    let write = v.write;
+    let loss = v.loss;
+    let tone1 = v.tone1;
+    let tone2 = v.tone2;
+    const toneCoef = v.toneCoef;
+    let stuck = v.stuck;
+    let bowVel = v.bowVel;
+    let force = v.force;
+    let noise = v.noise;
+    let fade = v.kill > 0 ? v.kill : 1;
+    let peak = 0;
+
+    for (let i = 0; i < count; i++) {
+      // 弓の速さと圧力を目標に近づける。
+      bowVel += (v.bowVelTarget - bowVel) * (v.released ? this.releaseCoef : v.attackCoef);
+      force += (v.forceTarget - force) * this.forceCoef;
+      if (v.lift > 0 && --v.lift === 0) v.forceTarget = 0;
+
+      // ビブラート: 指を揺らして弦長（ナット側の遅延）を変える。
+      let nutDelay = sp.nutDelay;
+      const sinceStart = v.elapsed++ - vibratoStart;
+      if (sinceStart > 0) {
+        const depth = VIBRATO_DEPTH * (sinceStart < vibratoRamp ? sinceStart / vibratoRamp : 1);
+        v.vibratoPhase += vibratoStep;
+        nutDelay *= 1 - depth * Math.sin(v.vibratoPhase);
+      }
+
+      // 駒とナットで反射して弓の位置に戻ってきた波。ナット側は小数の遅延を 4 点で補間して読む。
+      const fromBridgeRaw = bridge[(write - bridgeDelay) & mask];
+      loss = b0 * fromBridgeRaw + p * loss;
+      const fromBridge = -loss;
+      const whole = Math.floor(nutDelay);
+      const frac = nutDelay - whole;
+      const base = write - whole;
+      const d = 1 + frac;
+      const s0 = nut[(base + 1) & mask];
+      const s1 = nut[base & mask];
+      const s2 = nut[(base - 1) & mask];
+      const s3 = nut[(base - 2) & mask];
+      const fromNut = -(
+        (-s0 * (d - 1) * (d - 2) * (d - 3)) / 6 +
+        (s1 * d * (d - 2) * (d - 3)) / 2 -
+        (s2 * d * (d - 1) * (d - 3)) / 2 +
+        (s3 * d * (d - 1) * (d - 2)) / 6
+      );
+
+      // 弓がなかった場合の弦の速度と、弓との速度差。
+      const history = fromBridge + fromNut;
+      noise += (this.random(v) - 0.5 - noise) * 0.3;
+      const relative = history - bowVel * (1 + BOW_NOISE * 2 * noise);
+
+      // 摩擦を解いて、弦と弓の速度差 delta（滑り速度）を求める。
+      let delta = relative;
+      if (force > 1e-6) {
+        const limit = force * MU_STATIC;
+        const magnitude = relative < 0 ? -relative : relative;
+        // 滑っている場合の解（速度差が負の向きにそろえて解く）
+        const c = -magnitude + force * MU_DYNAMIC;
+        const b = SLIP_VELOCITY + c;
+        const disc = b * b - 4 * SLIP_VELOCITY * (limit - magnitude);
+        const canSlip = magnitude > limit || (b < 0 && disc >= 0);
+        if (stuck && magnitude <= limit) {
+          delta = 0;
+        } else if (canSlip) {
+          const slip = (b - Math.sqrt(disc)) / 2;
+          delta = relative < 0 ? slip : -slip;
+          stuck = false;
+        } else {
+          delta = 0;
+          stuck = true;
+        }
+      } else {
+        stuck = false;
+      }
+      // 摩擦力が弦に加える速度。弓から両側へ同じ大きさの波が出ていく。
+      const injected = delta - relative;
+      nut[write] = fromBridge + injected;
+      bridge[write] = fromNut + injected;
+      write = (write + 1) & mask;
+
+      // 駒に届く波が、胴を鳴らす力になる。
+      if (killStep > 0) fade = Math.max(0, fade - killStep);
+      tone1 += (fromBridgeRaw - tone1) * toneCoef;
+      tone2 += (tone1 - tone2) * toneCoef;
+      bus[i] += tone2 * gain * fade;
+      const magnitude = fromBridgeRaw < 0 ? -fromBridgeRaw : fromBridgeRaw;
+      if (magnitude > peak) peak = magnitude;
+    }
+
+    v.write = write;
+    v.loss = loss;
+    v.tone1 = tone1;
+    v.tone2 = tone2;
+    v.stuck = stuck;
+    v.bowVel = bowVel;
+    v.force = force;
+    v.noise = noise;
+
+    if (killStep > 0) {
+      v.kill = fade;
+      if (fade <= 0) {
+        v.active = false;
+        v.kill = 0;
+      }
+    } else if (!v.released || v.lift > 0 || peak >= SILENCE) {
+      v.quiet = 0;
+    } else {
+      // 弓を離したあと、弦を 1 周する時間より長く無音が続いたら解放する。
+      v.quiet += count;
+      if (v.quiet > sp.nutDelay + sp.bridgeDelay + 2 * BLOCK) v.active = false;
+    }
+  }
+}
+
+/** 2 倍の周波数から落とすときの半帯域ローパス（係数の和は 1）。 */
+const DECIMATION = [-0.03125, 0, 0.28125, 0.5, 0.28125, 0, -0.03125];

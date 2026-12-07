@@ -246,8 +246,8 @@ function registerIpc(win: BrowserWindow): void {
 
 function createWindow(): void {
   const win = new BrowserWindow({
-    width: 1280,
-    height: 900,
+    width: 1920,
+    height: 1080,
     title: "Music Sheet Player",
     webPreferences: {
       preload: path.join(here, "preload.cjs"),
