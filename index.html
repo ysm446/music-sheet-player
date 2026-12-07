@@ -30,6 +30,13 @@
       <aside class="parts">
         <h2>パート</h2>
         <ul id="parts"><li class="muted">楽譜を開くと表示されます</li></ul>
+        <section class="acoustics" aria-labelledby="acoustics-title">
+          <h2 id="acoustics-title">空間音響</h2>
+          <label for="hall">コンサートホール <output id="hall-value" for="hall">0%</output></label>
+          <input id="hall" type="range" min="0" max="100" value="0" />
+          <label for="echo">エコー <output id="echo-value" for="echo">0%</output></label>
+          <input id="echo" type="range" min="0" max="100" value="0" />
+        </section>
       </aside>
       <main id="score-wrap">
         <div id="message" class="message">「楽譜を開く」から .mscz / .mxl / .musicxml ファイルを選んでください。</div>

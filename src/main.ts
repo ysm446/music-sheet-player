@@ -32,6 +32,22 @@ const osmd = new OpenSheetMusicDisplay(scoreEl, {
   followCursor: true,
 });
 const player = new Player();
+for (const effect of ["hall", "echo"] as const) {
+  const slider = $<HTMLInputElement>(effect);
+  const output = $<HTMLOutputElement>(effect + "-value");
+  const storageKey = "acoustics-" + effect;
+  const saved = Number(localStorage.getItem(storageKey));
+  if (Number.isFinite(saved)) slider.value = String(saved);
+  const apply = () => {
+    output.value = slider.value + "%";
+    player.setEffect(effect, slider.valueAsNumber / 100);
+  };
+  apply();
+  slider.addEventListener("input", () => {
+    apply();
+    localStorage.setItem(storageKey, slider.value);
+  });
+}
 let performance: Performance | undefined;
 let seeking = false;
 
@@ -307,7 +323,7 @@ window.addEventListener("keydown", (event) => {
   if (event.key !== "ArrowRight" && event.key !== "ArrowLeft") return;
   if (event.ctrlKey || event.altKey || event.metaKey || event.shiftKey || !performance) return;
   const focused = document.activeElement;
-  if (focused instanceof HTMLSelectElement || focused === tempoInput) return;
+  if (focused instanceof HTMLSelectElement || focused === tempoInput || focused?.closest(".acoustics")) return;
   event.preventDefault();
   // 音が鳴り始める時刻（昇順、重複なし）。
   const onsets = [...new Set(performance.notes.map((n) => n.time))].sort((a, b) => a - b);

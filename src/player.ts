@@ -4,6 +4,7 @@ import harpsichordProcessorUrl from "./harpsichord/processor.ts?worker&url";
 import fluteProcessorUrl from "./flute/processor.ts?worker&url";
 import type { InstrumentMessage } from "./worklet/messages";
 import type { NoteEvent, Performance } from "./score";
+import { Acoustics, type Effect } from "./acoustics";
 
 /** 物理モデル音源の種類と、その AudioWorklet。 */
 const MODELS = {
@@ -49,6 +50,18 @@ function eventOrder(e: TimedEvent): number {
 }
 
 export class Player {
+  private acoustics?: Acoustics;
+  private effects = { hall: 0, echo: 0 };
+
+  setEffect(effect: Effect, amount: number): void {
+    this.effects[effect] = amount;
+    this.acoustics?.set(effect, amount);
+  }
+
+  private applyEffects(): void {
+    this.acoustics?.set("hall", this.effects.hall);
+    this.acoustics?.set("echo", this.effects.echo);
+  }
   private ctx?: AudioContext;
   private ctxReady?: Promise<AudioContext>;
   private models = new Map<Engine, AudioWorkletNode>();
@@ -93,13 +106,14 @@ export class Player {
   private ensureContext(): Promise<AudioContext> {
     this.ctxReady ??= (async () => {
       const ctx = new AudioContext();
+      this.acoustics = new Acoustics(ctx, ctx.destination);
       // 擦弦楽器は 1 つのモジュールに複数のプロセッサーが入っているので、同じ URL は 1 回だけ読み込む。
       for (const url of new Set(Object.values(MODELS).map((model) => model.url))) {
         await ctx.audioWorklet.addModule(url);
       }
       for (const name of Object.keys(MODELS) as Engine[]) {
         const node = new AudioWorkletNode(ctx, MODELS[name].processor, { numberOfInputs: 0, outputChannelCount: [2] });
-        node.connect(ctx.destination);
+        node.connect(this.acoustics.input);
         this.models.set(name, node);
       }
       this.ctx = ctx;
@@ -179,6 +193,8 @@ export class Player {
     if (!this.ctx || !this.performance || this.isPlaying) return;
     this.endPreview();
     await this.ctx.resume();
+    this.acoustics?.clear();
+    this.applyEffects();
     if (this.pausedAt >= this.performance.totalTime) this.pausedAt = 0;
     this.startSongTime = this.pausedAt;
     this.startCtxTime = this.ctx.currentTime + START_DELAY;
@@ -225,6 +241,8 @@ export class Player {
     await ctx.resume();
     if (this.isPlaying) return;
     this.endPreview();
+    this.acoustics?.clear();
+    this.applyEffects();
     const notes = perf.notes.filter(
       (n) => n.time <= seconds + 1e-6 && n.time + n.duration > seconds + 1e-6 && !this.muted.has(n.partIndex),
     );
@@ -272,13 +290,14 @@ export class Player {
     else this.muted.delete(partIndex);
   }
 
-  private halt(): void {
+  private halt(keepTail = false): void {
     this.endPreview();
     if (this.timer !== undefined) {
       window.clearInterval(this.timer);
       this.timer = undefined;
     }
     this.postAll({ type: "silence" });
+    if (!keepTail) this.acoustics?.clear();
     this.pedalDown.clear();
   }
 
@@ -301,7 +320,8 @@ export class Player {
     }
 
     if (this.position >= perf.totalTime + 0.5) {
-      this.stop();
+      this.halt(true);
+      this.pausedAt = 0;
       this.onEnd?.();
     }
   }
