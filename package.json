@@ -1,7 +1,7 @@
 {
   "name": "music-sheet-player",
   "version": "0.1.0",
-  "description": "MuseScore / MusicXML の楽譜を表示し、SoundFont で演奏するデスクトップアプリ",
+  "description": "MuseScore / MusicXML の楽譜を表示し、物理モデル音源で演奏するデスクトップアプリ",
   "private": true,
   "type": "module",
   "main": "dist-electron/main.js",
@@ -11,8 +11,7 @@
     "start": "electron ."
   },
   "dependencies": {
-    "opensheetmusicdisplay": "^3.0.0",
-    "spessasynth_lib": "^4.4.12"
+    "opensheetmusicdisplay": "^3.0.0"
   },
   "devDependencies": {
     "@types/node": "^26.6.11",

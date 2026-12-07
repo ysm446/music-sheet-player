@@ -1,7 +1,7 @@
 # plan — 実装方針と優先順位
 
 作成日時: 2026-12-02 23:35
-更新日時: 2026-12-08 07:30
+更新日時: 2026-12-08 08:15
 
 ## 技術構成
 
@@ -10,20 +10,13 @@
 | デスクトップ化 | Electron | Node.js だけで開発できる（Rust 不要）。楽譜表示・音声再生の Web ライブラリをそのまま使える |
 | 画面 | Vite + TypeScript | 高速なビルドと型チェック |
 | 楽譜表示 | OpenSheetMusicDisplay (OSMD) | MusicXML を描画でき、再生カーソル API がある |
-| 音源再生 | spessasynth_lib | SoundFont（sf2/sf3）を Web Audio で鳴らせる。GM 全楽器対応 |
-| 物理モデル音源 | 自作の AudioWorklet（`src/piano/`、`src/bowed/`、`src/harpsichord/`、共通部分は `src/worklet/`） | 外部ライブラリなしで、SoundFont と同じ noteOn / noteOff で鳴らせる |
+| 物理モデル音源 | 自作の AudioWorklet（`src/piano/`、`src/bowed/`、`src/harpsichord/`、共通部分は `src/worklet/`） | 外部ライブラリなしで、noteOn / noteOff で鳴らせる。録音サンプルを使わない |
 | `.mscz` 読み込み | MuseScore 4 の CLI（`MuseScore4.exe -o out.mxl in.mscz`）で MusicXML に変換 | `.mscz` 独自形式を自前で解析するより確実 |
-
-## 音源（SoundFont）
-
-- 既定では MuseScore 4 付属の `C:\Program Files\MuseScore 4\sound\MS Basic.sf3`（MIT ライセンス）を読み込む。
-- 見つからない場合や、より高音質な音源を使いたい場合は、ユーザーが `.sf2` / `.sf3` を選べる。
-- SoundFont はサイズが大きい（約 50MB）ため、リポジトリには含めない。
 
 ## 物理モデル音源
 
-- 方針: SoundFont は使わない方向。物理モデルのある楽器から順に置き換え、すべて揃ったら SoundFont と spessasynth_lib を外す。それまではパートごとに切り替えられるようにしておく。
-- 既定の音源は、物理モデルのある楽器（ピアノ、チェンバロ、バイオリン、ビオラ、チェロ、コントラバス）のパートが物理モデル、それ以外が SoundFont。楽器は次の順に見て決める。
+- 方針: 音源は物理モデルだけにする。SoundFont（サンプル音源）と spessasynth_lib は 2026-12-08 に外した。パートを鳴らす楽器は、パートごとにプルダウンで切り替えられる。
+- 既定の音源は、物理モデルのある楽器（ピアノ、チェンバロ、バイオリン、ビオラ、チェロ、コントラバス）のパートは、その楽器の物理モデル。それ以外の楽器（管楽器など）は、音が出なくならないようにピアノの物理モデルで鳴らす。打楽器は物理モデルがないので鳴らさない。楽器は次の順に見て決める。
   1. MusicXML の `instrument-sound`（例: `strings.violin`、`strings.cello`、`keyboard.piano`）。Electron のメインプロセスで読み取って画面に渡す（OSMD は読まないため）。
   2. パート名（Violin 1、Viola、Violoncello、Cembalo、ピアノ など）。`instrument-sound` が物理モデルの楽器に当てはまらない場合（合奏を表す `strings.group` など）も、パート名を見る。
   3. MIDI の音色番号（ピアノ系 = GM プログラム 0〜5 と 7、チェンバロ = 6、バイオリン = 40、ビオラ = 41、チェロ = 42、コントラバス = 43、フィドル = 110）。`instrument-sound` が書いてある楽譜では使わない。MuseScore 4 の書き出しでは、どの楽器もピアノの番号になることがあるので最後に見る。
@@ -61,13 +54,13 @@
 
 - ペダル記号（線、Ped. ／ ＊、踏み替え）を `src/pedal.ts` で読み取り、演奏時刻の「踏む／離す」イベントにする。反復で飛んだ先でも正しい状態になるようにしている。
 - 踏み替えは、離してから 0.08 秒後に踏み直す。
-- 物理モデルにはペダルのメッセージとして、SoundFont にはサステイン（CC64）として送る。
+- 音源にはペダルのメッセージとして送る（ペダルのない楽器は無視する）。
 
 ## 再生の仕組み
 
 1. OSMD で MusicXML を読み込み、描画する。
 2. OSMD のカーソルで楽譜を先頭から走査し、各ステップの音符（音高・長さ・パート）とテンポから、秒単位の演奏イベント列を作る。
-3. 演奏イベントを、パートの音源（spessasynth のシンセサイザー、または物理モデルの AudioWorklet）に noteOn / noteOff で送る。SoundFont ではパートごとに MIDI チャンネルを割り当て、楽器名から GM プログラムを決める。
+3. 演奏イベントを、パートの音源（物理モデルの AudioWorklet）に noteOn / noteOff で送る。
 4. 再生時刻に合わせて OSMD のカーソルを進める。
 
 楽譜をクリックすると再生位置を移す。止まっているときは、その位置で鳴っている音を短く鳴らす（試し弾き）。試し弾きの消音は時刻の予約ではなくタイマーで送り、次のクリックや再生開始ですぐ取り消せるようにしている。

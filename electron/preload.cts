@@ -4,8 +4,6 @@ import { contextBridge, ipcRenderer } from "electron";
 contextBridge.exposeInMainWorld("api", {
   openScore: () => ipcRenderer.invoke("score:open"),
   initialScore: () => ipcRenderer.invoke("score:initial"),
-  loadDefaultSoundFont: () => ipcRenderer.invoke("soundfont:default"),
-  openSoundFont: () => ipcRenderer.invoke("soundfont:open"),
   // メニュー（最近開いたファイルなど）から楽譜が開かれたときの通知
   onScoreLoading: (callback: (name: string) => void) => {
     ipcRenderer.on("score:loading", (_event, name: string) => callback(name));

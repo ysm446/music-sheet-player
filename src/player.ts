@@ -1,5 +1,3 @@
-import { WorkletSynthesizer } from "spessasynth_lib";
-import processorUrl from "spessasynth_lib/dist/spessasynth_processor.min.js?url";
 import pianoProcessorUrl from "./piano/processor.ts?worker&url";
 import bowedProcessorUrl from "./bowed/processor.ts?worker&url";
 import harpsichordProcessorUrl from "./harpsichord/processor.ts?worker&url";
@@ -15,24 +13,18 @@ const MODELS = {
   contrabass: { url: bowedProcessorUrl, processor: "contrabass-processor" },
   harpsichord: { url: harpsichordProcessorUrl, processor: "harpsichord-processor" },
 } as const;
-export type ModelEngine = keyof typeof MODELS;
+/** パートを鳴らす音源（物理モデルの楽器）。 */
+export type Engine = keyof typeof MODELS;
+/** 音源の指定がないパートを鳴らす音源。 */
+const DEFAULT_ENGINE: Engine = "piano";
 
-/** パートを鳴らす音源。soundfont はサンプル音源、それ以外は物理モデル。 */
-export type Engine = "soundfont" | ModelEngine;
-
-type Controller = Parameters<WorkletSynthesizer["controllerChange"]>[1];
-const CC_VOLUME = 7 as Controller;
-const CC_SUSTAIN = 64 as Controller;
-const CC_ALL_SOUND_OFF = 120 as Controller;
-
-/** どれだけ先までシンセに予約するか（秒）。短いほど停止・ミュートの反応が速い。 */
+/** どれだけ先まで音源に予約するか（秒）。短いほど停止・ミュートの反応が速い。 */
 const LOOKAHEAD = 0.15;
 const TICK_MS = 25;
 /** 再生開始までの余裕。停止前に予約済みのイベントより後に始めるため LOOKAHEAD より長くする。 */
 const START_DELAY = LOOKAHEAD + 0.1;
 /** 同じ音の連打が区切れて聞こえるよう、音の長さを少し縮める。 */
 const LEGATO = 0.95;
-const MASTER_GAIN = 1.5;
 /** 試し弾き（止まっているときに楽譜をクリックして鳴らす音）の長さの範囲（秒）。 */
 const PREVIEW_MIN = 0.3;
 const PREVIEW_MAX = 1.5;
@@ -55,9 +47,8 @@ function eventOrder(e: TimedEvent): number {
 export class Player {
   private ctx?: AudioContext;
   private ctxReady?: Promise<AudioContext>;
-  private synth?: WorkletSynthesizer;
-  private models = new Map<ModelEngine, AudioWorkletNode>();
-  /** パートごとの音源。指定のないパートは SoundFont。 */
+  private models = new Map<Engine, AudioWorkletNode>();
+  /** パートごとの音源。指定のないパートは DEFAULT_ENGINE。 */
   private engines = new Map<number, Engine>();
   /** いまペダルを踏んでいるパート（予約済みのイベントまで含めた状態）。 */
   private pedalDown = new Set<number>();
@@ -81,7 +72,7 @@ export class Player {
   }
 
   get isReady(): boolean {
-    return !!this.synth || this.models.size > 0;
+    return this.models.size > 0;
   }
 
   /** 曲頭からの現在位置（秒、テンポ 100% 換算）。 */
@@ -90,7 +81,7 @@ export class Player {
     return Math.max(this.startSongTime, this.startSongTime + (this.ctx.currentTime - this.startCtxTime) * this.rate);
   }
 
-  /** 音声出力と物理モデル音源を用意する。SoundFont がなくても物理モデルは鳴らせる。 */
+  /** 音声出力と物理モデル音源を用意する。 */
   async init(): Promise<void> {
     await this.ensureContext();
   }
@@ -98,12 +89,11 @@ export class Player {
   private ensureContext(): Promise<AudioContext> {
     this.ctxReady ??= (async () => {
       const ctx = new AudioContext();
-      await ctx.audioWorklet.addModule(processorUrl);
       // 擦弦楽器は 1 つのモジュールに複数のプロセッサーが入っているので、同じ URL は 1 回だけ読み込む。
       for (const url of new Set(Object.values(MODELS).map((model) => model.url))) {
         await ctx.audioWorklet.addModule(url);
       }
-      for (const name of Object.keys(MODELS) as ModelEngine[]) {
+      for (const name of Object.keys(MODELS) as Engine[]) {
         const node = new AudioWorkletNode(ctx, MODELS[name].processor, { numberOfInputs: 0, outputChannelCount: [2] });
         node.connect(ctx.destination);
         this.models.set(name, node);
@@ -115,27 +105,13 @@ export class Player {
     return this.ctxReady;
   }
 
-  private post(engine: ModelEngine, message: InstrumentMessage): void {
+  private post(engine: Engine, message: InstrumentMessage): void {
     this.models.get(engine)?.port.postMessage(message);
   }
 
   /** すべての物理モデル音源に送る。 */
   private postAll(message: InstrumentMessage): void {
     for (const node of this.models.values()) node.port.postMessage(message);
-  }
-
-  async loadSoundFont(data: Uint8Array): Promise<void> {
-    const ctx = await this.ensureContext();
-    if (!this.synth) {
-      this.synth = new WorkletSynthesizer(ctx);
-      this.synth.connect(ctx.destination);
-      // 既定のままだと小さめなので少し持ち上げる（大編成で割れない程度）
-      this.synth.setSystemParameter("gain", MASTER_GAIN);
-    }
-    const buffer = data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength) as ArrayBuffer;
-    await this.synth.soundBankManager.addSoundBank(buffer, "main");
-    await this.synth.isReady;
-    if (this.performance) this.applyParts();
   }
 
   setPerformance(performance: Performance): void {
@@ -157,7 +133,7 @@ export class Player {
   }
 
   getEngine(partIndex: number): Engine {
-    return this.engines.get(partIndex) ?? "soundfont";
+    return this.engines.get(partIndex) ?? DEFAULT_ENGINE;
   }
 
   /** パートの音源を切り替える。再生中でも切り替えられる。 */
@@ -167,16 +143,7 @@ export class Player {
     if (!part || part.isDrum || previous === engine) return;
     this.engines.set(partIndex, engine);
     // 切り替え前の音源で鳴っている音・予約済みの音を消し、ペダルも離す。
-    if (previous === "soundfont") {
-      if (this.synth && this.ctx) {
-        const after = { time: this.ctx.currentTime + LOOKAHEAD + 0.02 };
-        this.synth.controllerChange(part.channel, CC_SUSTAIN, 0, after);
-        this.synth.controllerChange(part.channel, CC_ALL_SOUND_OFF, 0);
-        this.synth.controllerChange(part.channel, CC_ALL_SOUND_OFF, 0, after);
-      }
-    } else {
-      this.post(previous, { type: "silence", part: partIndex });
-    }
+    this.post(previous, { type: "silence", part: partIndex });
     // 再生中なら、いまのペダルの状態を新しい音源に伝える。
     if (this.isPlaying && this.ctx && this.pedalDown.has(partIndex)) {
       this.sendPedal(partIndex, true, this.ctx.currentTime + LOOKAHEAD + 0.03);
@@ -188,24 +155,17 @@ export class Player {
     if (!part || part.isDrum) return;
     if (down) this.pedalDown.add(partIndex);
     else this.pedalDown.delete(partIndex);
-    const engine = this.getEngine(partIndex);
-    if (engine !== "soundfont") {
-      this.post(engine, { type: "pedal", down, part: partIndex, time });
-    } else {
-      this.synth?.controllerChange(part.channel, CC_SUSTAIN, down ? 127 : 0, { time });
-    }
+    this.post(this.getEngine(partIndex), { type: "pedal", down, part: partIndex, time });
   }
 
-  /** パートごとの音色と音量をシンセに設定する。 */
+  /** パートごとの音量を音源に設定する。 */
   private applyParts(): void {
     if (!this.performance) return;
     for (const part of this.performance.parts) {
       if (part.isDrum) continue;
       const volume = Math.min(1, part.volume);
-      // MIDI の音量（CC7）は振幅が値の 2 乗に比例するので、物理モデルも同じ曲線にする。
+      // MIDI の音量（CC7）と同じく、振幅を値の 2 乗に比例させる。
       this.postAll({ type: "gain", part: part.index, gain: volume * volume });
-      this.synth?.programChange(part.channel, part.program);
-      this.synth?.controllerChange(part.channel, CC_VOLUME, Math.round(volume * 127));
     }
   }
 
@@ -240,8 +200,7 @@ export class Player {
   /** 再生位置を移す。再生中だった場合は、移した先から再生を再開してから完了する。 */
   async seek(seconds: number): Promise<void> {
     const wasPlaying = this.isPlaying;
-    // 止まっているときは、鳴らす音が予約されていないので、試し弾きの音だけ止めればよい
-    // （halt は少し先の時刻にも全消音を予約するので、直後の試し弾きが切れてしまう）。
+    // 止まっているときは、鳴らす音が予約されていないので、試し弾きの音だけ止めればよい。
     if (wasPlaying) this.halt();
     else this.endPreview();
     this.pausedAt = Math.max(0, seconds);
@@ -286,15 +245,9 @@ export class Player {
   /** パートの音源に、発音（on）または消音を送る。time は AudioContext の時刻。 */
   private sendNote(partIndex: number, key: number, velocity: number, on: boolean, time: number): void {
     const part = this.performance?.parts[partIndex];
-    if (!part) return;
-    const engine = part.isDrum ? "soundfont" : this.getEngine(partIndex);
-    if (engine !== "soundfont") {
-      this.post(engine, { type: "note", on, part: partIndex, key, velocity, time });
-    } else if (on) {
-      this.synth?.noteOn(part.channel, key, velocity, { time });
-    } else {
-      this.synth?.noteOff(part.channel, key, { time });
-    }
+    // 打楽器の物理モデルはまだないので、鳴らさない。
+    if (!part || part.isDrum) return;
+    this.post(this.getEngine(partIndex), { type: "note", on, part: partIndex, key, velocity, time });
   }
 
   /** テンポ倍率（1 = 楽譜どおり）。再生中でも途切れずに切り替える。 */
@@ -319,18 +272,8 @@ export class Player {
       window.clearInterval(this.timer);
       this.timer = undefined;
     }
-    const synth = this.synth;
-    const ctx = this.ctx;
     this.postAll({ type: "silence" });
     this.pedalDown.clear();
-    if (!synth || !ctx) return;
-    synth.stopAll(true);
-    // 既に予約済みのイベントが鳴り残らないよう、予約区間の後にもペダルを離して全消音を送る。
-    const after = { time: ctx.currentTime + LOOKAHEAD + 0.02 };
-    for (let ch = 0; ch < 16; ch++) {
-      synth.controllerChange(ch, CC_SUSTAIN, 0, after);
-      synth.controllerChange(ch, CC_ALL_SOUND_OFF, 0, after);
-    }
   }
 
   private tick(): void {

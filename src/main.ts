@@ -21,8 +21,6 @@ const tempoResetButton = $<HTMLButtonElement>("tempo-reset");
 const zoomOutButton = $<HTMLButtonElement>("zoom-out");
 const zoomInButton = $<HTMLButtonElement>("zoom-in");
 const zoomLabel = $<HTMLSpanElement>("zoom-value");
-const soundFontButton = $<HTMLButtonElement>("soundfont");
-const soundFontLabel = $<HTMLSpanElement>("soundfont-name");
 const partsList = $<HTMLUListElement>("parts");
 const message = $<HTMLDivElement>("message");
 const scoreEl = $<HTMLDivElement>("score");
@@ -96,7 +94,6 @@ function updateButtons(): void {
 // ---- パートごとの音源 ----
 
 const ENGINE_LABELS: Record<Engine, string> = {
-  soundfont: "SoundFont",
   piano: "ピアノ（物理モデル）",
   violin: "バイオリン（物理モデル）",
   viola: "ビオラ（物理モデル）",
@@ -124,21 +121,24 @@ const ENGINE_RULES: { engine: Engine; sound: string; name: RegExp; programs: num
   { engine: "piano", sound: "keyboard.piano", name: /piano|klavier|ピアノ/i, programs: [0, 1, 2, 3, 4, 5, 7] },
 ];
 
+/** 物理モデルのない楽器のパートを鳴らす音源。 */
+const FALLBACK_ENGINE: Engine = "piano";
+
 /**
  * 物理モデルのある楽器（ピアノ、チェンバロ、バイオリン、ビオラ、チェロ、コントラバス）のパートは、選択がなければ物理モデルで鳴らす。
  * 楽器は、instrument-sound（例: strings.violin）、パート名、MIDI の音色番号の順に見て決める。
  * MuseScore 4 の書き出しでは音色番号がどの楽器もピアノになることがあるので、音色番号は最後に見る。
+ * 物理モデルのない楽器（管楽器など）は、音が出なくならないように FALLBACK_ENGINE で鳴らす。
  */
 function defaultEngine(part: Part, sound: string): Engine {
-  if (part.isDrum) return "soundfont";
   const bySound = sound ? ENGINE_RULES.find((rule) => sound.startsWith(rule.sound)) : undefined;
   if (bySound) return bySound.engine;
   // 楽器の種類が合奏（strings.group など）の場合もあるので、合わなければパート名を見る（Violin 1 など）。
   const byName = ENGINE_RULES.find((rule) => rule.name.test(part.name));
   if (byName) return byName.engine;
   // 楽器の種類が書いてある楽譜では、音色番号は当てにしない。
-  if (sound) return "soundfont";
-  return ENGINE_RULES.find((rule) => rule.programs.includes(part.program))?.engine ?? "soundfont";
+  if (sound) return FALLBACK_ENGINE;
+  return ENGINE_RULES.find((rule) => rule.programs.includes(part.program))?.engine ?? FALLBACK_ENGINE;
 }
 
 function savedEngine(scoreName: string, part: Part, sound: string): Engine {
@@ -159,7 +159,8 @@ function renderParts(perf: Performance, scoreName: string, partSounds: string[])
       checkbox.title = "チェックを外すとミュート";
       checkbox.addEventListener("change", () => player.setMuted(part.index, !checkbox.checked));
       const name = document.createElement("span");
-      name.textContent = part.isDrum ? `${part.name}（打楽器）` : part.name;
+      // 打楽器の物理モデルはまだないので、音は出ない。
+      name.textContent = part.isDrum ? `${part.name}（打楽器・音なし）` : part.name;
       label.append(checkbox, name);
       li.append(label);
       if (!part.isDrum) {
@@ -228,33 +229,6 @@ window.api.onScoreLoaded((file) => {
 });
 window.api.onScoreError(showScoreError);
 
-// ---- 音源 ----
-
-async function applySoundFont(file: { name: string; data: Uint8Array }): Promise<void> {
-  soundFontLabel.textContent = `音源: ${file.name} を読み込み中…`;
-  await player.loadSoundFont(file.data);
-  soundFontLabel.textContent = `音源: ${file.name}`;
-  updateButtons();
-}
-
-soundFontButton.addEventListener("click", async () => {
-  try {
-    const file = await window.api.openSoundFont();
-    if (file) await applySoundFont(file);
-  } catch (error) {
-    soundFontLabel.textContent = `音源の読み込みに失敗: ${(error as Error).message}`;
-  }
-});
-
-async function loadDefaultSoundFont(): Promise<void> {
-  try {
-    const file = await window.api.loadDefaultSoundFont();
-    if (file) await applySoundFont(file);
-    else soundFontLabel.textContent = "音源: 既定の SoundFont が見つかりません。「音源を選ぶ」から .sf2 / .sf3 を選んでください";
-  } catch (error) {
-    soundFontLabel.textContent = `音源の読み込みに失敗: ${(error as Error).message}`;
-  }
-}
 
 // ---- 再生操作 ----
 
@@ -407,6 +381,5 @@ async function openInitialScore(): Promise<void> {
 setZoom(zoom);
 updateButtons();
 void player.init().then(updateButtons, (error) => showMessage(`音声出力を初期化できませんでした。\n${(error as Error).message}`, true));
-void loadDefaultSoundFont();
 void openInitialScore();
 window.setInterval(frame, 30);

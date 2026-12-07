@@ -18,11 +18,6 @@ interface ScoreFile {
   partSounds: string[];
 }
 
-interface SoundFontFile {
-  name: string;
-  data: Uint8Array;
-}
-
 /** MuseScore 本体の候補。環境変数 MUSESCORE_PATH で上書きできる。 */
 function findMuseScore(): string | undefined {
   const programFiles = process.env["ProgramFiles"] ?? "C:\\Program Files";
@@ -30,17 +25,6 @@ function findMuseScore(): string | undefined {
     process.env["MUSESCORE_PATH"],
     path.join(programFiles, "MuseScore 4", "bin", "MuseScore4.exe"),
     path.join(programFiles, "MuseScore 3", "bin", "MuseScore3.exe"),
-  ];
-  return candidates.find((p): p is string => !!p && existsSync(p));
-}
-
-/** 既定の SoundFont 候補（MuseScore 付属の音源）。 */
-function findDefaultSoundFont(): string | undefined {
-  const programFiles = process.env["ProgramFiles"] ?? "C:\\Program Files";
-  const candidates = [
-    process.env["SOUNDFONT_PATH"],
-    path.join(programFiles, "MuseScore 4", "sound", "MS Basic.sf3"),
-    path.join(programFiles, "MuseScore 3", "sound", "MuseScore_General.sf3"),
   ];
   return candidates.find((p): p is string => !!p && existsSync(p));
 }
@@ -252,10 +236,6 @@ function buildMenu(): void {
   Menu.setApplicationMenu(Menu.buildFromTemplate(template));
 }
 
-async function loadSoundFont(filePath: string): Promise<SoundFontFile> {
-  return { name: path.basename(filePath), data: new Uint8Array(await readFile(filePath)) };
-}
-
 const SCORE_EXTENSIONS = [".mscz", ".mxl", ".musicxml", ".xml"];
 
 /** コマンドライン引数で渡された楽譜ファイル（例: electron . path/to/score.mscz）。 */
@@ -265,7 +245,7 @@ function initialScorePath(): string | undefined {
     .find((arg) => SCORE_EXTENSIONS.includes(path.extname(arg).toLowerCase()) && existsSync(arg));
 }
 
-function registerIpc(win: BrowserWindow): void {
+function registerIpc(): void {
   ipcMain.handle("score:initial", async (): Promise<ScoreFile | null> => {
     const initial = initialScorePath();
     return initial ? openScorePath(initial) : null;
@@ -274,21 +254,6 @@ function registerIpc(win: BrowserWindow): void {
   ipcMain.handle("score:open", async (): Promise<ScoreFile | null> => {
     const filePath = await showOpenScoreDialog();
     return filePath ? openScorePath(filePath) : null;
-  });
-
-  ipcMain.handle("soundfont:default", async (): Promise<SoundFontFile | null> => {
-    const found = findDefaultSoundFont();
-    return found ? loadSoundFont(found) : null;
-  });
-
-  ipcMain.handle("soundfont:open", async (): Promise<SoundFontFile | null> => {
-    const result = await dialog.showOpenDialog(win, {
-      title: "SoundFont を選ぶ",
-      properties: ["openFile"],
-      filters: [{ name: "SoundFont", extensions: ["sf2", "sf3", "dls"] }],
-    });
-    if (result.canceled || result.filePaths.length === 0) return null;
-    return loadSoundFont(result.filePaths[0]);
   });
 }
 
@@ -307,7 +272,7 @@ function createWindow(): void {
   });
   mainWindow = win;
   win.on("closed", () => (mainWindow = undefined));
-  registerIpc(win);
+  registerIpc();
 
   const devUrl = process.env["VITE_DEV_SERVER_URL"];
   if (devUrl) {

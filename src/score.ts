@@ -4,7 +4,6 @@ import { Pedals, type PedalEvent } from "./pedal";
 
 /** OSMD の MidiInstrument.Percussion の値。 */
 const PERCUSSION = 128;
-const DRUM_CHANNEL = 9;
 const DEFAULT_BPM = 120;
 
 /** 演奏する 1 音。時刻は曲頭からの秒。 */
@@ -20,7 +19,6 @@ export interface NoteEvent {
 export interface Part {
   index: number;
   name: string;
-  channel: number;
   program: number;
   isDrum: boolean;
   volume: number;
@@ -52,20 +50,12 @@ function isDrumInstrument(instrument: Instrument): boolean {
 }
 
 function buildParts(osmd: OpenSheetMusicDisplay): Part[] {
-  let nextChannel = 0;
   return osmd.Sheet.Instruments.map((instrument, index) => {
     const isDrum = isDrumInstrument(instrument);
-    let channel = DRUM_CHANNEL;
-    if (!isDrum) {
-      if (nextChannel === DRUM_CHANNEL) nextChannel++;
-      channel = nextChannel % 16;
-      nextChannel++;
-    }
     const program = isDrum ? 0 : Math.min(Math.max(instrument.MidiInstrumentId ?? 0, 0), 127);
     return {
       index,
       name: instrument.Name || `パート ${index + 1}`,
-      channel,
       program,
       isDrum,
       volume: instrument.Volume ?? 1,

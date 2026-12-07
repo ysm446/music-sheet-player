@@ -1,14 +1,13 @@
 # Music Sheet Player
 
-MuseScore の楽譜ファイル（`.mscz`）や MusicXML を開き、楽譜を表示しながら SoundFont（録音サンプル音源）で演奏する Windows 向けデスクトップアプリです。
+MuseScore の楽譜ファイル（`.mscz`）や MusicXML を開き、楽譜を表示しながら物理モデル音源（楽器の発音の仕組みを計算して作る音源）で演奏する Windows 向けデスクトップアプリです。録音サンプル（SoundFont）は使いません。
 
 ## 必要なもの
 
 - Node.js（開発・起動用）
 - MuseScore 4（任意）
   - `.mscz` を開くときの変換に使います。
-  - 付属の音源 `MS Basic.sf3` を、既定の SoundFont として自動で読み込みます。
-  - MuseScore がない場合は、MusicXML（`.mxl` / `.musicxml`）を開き、「音源を選ぶ」から `.sf2` / `.sf3` を指定してください。
+  - MuseScore がない場合は、MusicXML（`.mxl` / `.musicxml`）を開いてください。
 
 ## 使い方
 
@@ -30,7 +29,9 @@ npx electron . path/to/score.mscz   # 楽譜を指定して起動
 - ▶ 再生 / 一時停止、■ 停止、シークバー。
 - テンポは BPM（♩ = 4 分音符 1 拍）で設定する。範囲は楽譜のテンポの 25〜200%。「楽譜どおり」で元に戻る。
 - 「表示 − / ＋」（Ctrl+- / Ctrl+= / Ctrl+0）で楽譜の表示倍率を変えられる。
-- 左のパート一覧のチェックを外すとミュートできる。
+- 左のパート一覧のチェックを外すとミュートできる。プルダウンで、パートを鳴らす楽器（ピアノ、チェンバロ、バイオリン、ビオラ、チェロ、コントラバス）を選べる。
+- 楽器は楽譜から自動で選ばれる。物理モデルのない楽器（管楽器など）はピアノで鳴り、打楽器は鳴らない。
+- 止まっているときに楽譜をクリックすると、その位置の音が鳴る。
 - `samples/test/` に動作確認用の楽譜があります。
 - `samples/vivaldi_summer_third_movement/` に、ヴィヴァルディ「夏」第 3 楽章の楽譜（バイオリンとピアノ版、合奏版）があります。
 
@@ -39,15 +40,16 @@ npx electron . path/to/score.mscz   # 楽譜を指定して起動
 | 変数 | 内容 |
 |---|---|
 | `MUSESCORE_PATH` | MuseScore 本体（`MuseScore4.exe`）の場所を指定する |
-| `SOUNDFONT_PATH` | 起動時に読み込む SoundFont を指定する |
 
 ## 構成
 
 ```
-electron/   メインプロセス（ファイル選択、.mscz 変換、SoundFont 読み込み）
-src/        画面（楽譜表示: OpenSheetMusicDisplay、再生: spessasynth_lib）
+electron/   メインプロセス（ファイル選択、.mscz 変換）
+src/        画面（楽譜表示: OpenSheetMusicDisplay、再生: 自作の物理モデル音源）
   score.ts    楽譜 → 演奏イベント列（秒単位）への変換
-  player.ts   SoundFont シンセへのノート予約、再生制御
+  player.ts   音源へのノート予約、再生制御
+  piano/ bowed/ harpsichord/   物理モデル音源（ピアノ、擦弦楽器、チェンバロ）
+  worklet/    物理モデル音源の AudioWorklet の共通部分
   main.ts     UI とカーソル追従
 docs/plan/  目的・計画・進捗
 ```

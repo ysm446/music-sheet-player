@@ -8,18 +8,11 @@ export interface ScoreFile {
   partSounds: string[];
 }
 
-export interface SoundFontFile {
-  name: string;
-  data: Uint8Array;
-}
-
 declare global {
   interface Window {
     api: {
       openScore(): Promise<ScoreFile | null>;
       initialScore(): Promise<ScoreFile | null>;
-      loadDefaultSoundFont(): Promise<SoundFontFile | null>;
-      openSoundFont(): Promise<SoundFontFile | null>;
       onScoreLoading(callback: (name: string) => void): void;
       onScoreLoaded(callback: (file: ScoreFile) => void): void;
       onScoreError(callback: (message: string) => void): void;
