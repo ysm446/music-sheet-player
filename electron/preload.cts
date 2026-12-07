@@ -1,0 +1,22 @@
+import { contextBridge, ipcRenderer } from "electron";
+
+// 画面（renderer）から使える API。型は src/api.d.ts に合わせる。
+contextBridge.exposeInMainWorld("api", {
+  openScore: () => ipcRenderer.invoke("score:open"),
+  initialScore: () => ipcRenderer.invoke("score:initial"),
+  loadDefaultSoundFont: () => ipcRenderer.invoke("soundfont:default"),
+  openSoundFont: () => ipcRenderer.invoke("soundfont:open"),
+  // メニュー（最近開いたファイルなど）から楽譜が開かれたときの通知
+  onScoreLoading: (callback: (name: string) => void) => {
+    ipcRenderer.on("score:loading", (_event, name: string) => callback(name));
+  },
+  onScoreLoaded: (callback: (file: unknown) => void) => {
+    ipcRenderer.on("score:loaded", (_event, file: unknown) => callback(file));
+  },
+  onScoreError: (callback: (message: string) => void) => {
+    ipcRenderer.on("score:error", (_event, message: string) => callback(message));
+  },
+  onZoom: (callback: (action: "in" | "out" | "reset") => void) => {
+    ipcRenderer.on("view:zoom", (_event, action: "in" | "out" | "reset") => callback(action));
+  },
+});

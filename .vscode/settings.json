@@ -1,0 +1,6 @@
+{
+  // start.bat は cmd で正しく読めるよう Shift-JIS（CP932）で保存している
+  "[bat]": {
+    "files.encoding": "shiftjis"
+  }
+}

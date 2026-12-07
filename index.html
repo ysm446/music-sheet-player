@@ -1,0 +1,46 @@
+<!doctype html>
+<html lang="ja">
+  <head>
+    <meta charset="UTF-8" />
+    <title>Music Sheet Player</title>
+  </head>
+  <body>
+    <header class="toolbar">
+      <button id="open" type="button">楽譜を開く</button>
+      <span class="sep"></span>
+      <button id="play" type="button" disabled>▶ 再生</button>
+      <button id="stop" type="button" disabled>■ 停止</button>
+      <input id="seek" type="range" min="0" max="1" step="0.01" value="0" disabled />
+      <span id="time" class="time">0:00 / 0:00</span>
+      <label class="tempo" title="曲頭のテンポを基準に変更します。曲中のテンポ変化は同じ比率で速く／遅くなります">
+        テンポ
+        <input id="tempo" type="range" min="30" max="240" step="1" value="120" disabled />
+        <span id="tempo-value">♩ = — BPM</span>
+      </label>
+      <button id="tempo-reset" type="button" class="small" title="楽譜どおりのテンポに戻す" disabled>楽譜どおり</button>
+      <span class="sep"></span>
+      <span class="zoom">
+        表示
+        <button id="zoom-out" type="button" class="small" title="楽譜を縮小 (Ctrl+-)">−</button>
+        <span id="zoom-value">70%</span>
+        <button id="zoom-in" type="button" class="small" title="楽譜を拡大 (Ctrl+=)">＋</button>
+      </span>
+      <span class="sep"></span>
+      <button id="soundfont" type="button">音源を選ぶ</button>
+    </header>
+    <div class="body">
+      <aside class="parts">
+        <h2>パート</h2>
+        <ul id="parts"><li class="muted">楽譜を開くと表示されます</li></ul>
+      </aside>
+      <main id="score-wrap">
+        <div id="message" class="message">「楽譜を開く」から .mscz / .mxl / .musicxml ファイルを選んでください。</div>
+        <div id="score"></div>
+      </main>
+    </div>
+    <footer class="statusbar">
+      <span id="soundfont-name">音源: 未読み込み</span>
+    </footer>
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>
