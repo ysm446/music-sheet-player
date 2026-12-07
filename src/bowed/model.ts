@@ -16,7 +16,7 @@
  *   その遮断周波数を弾く強さに連動させて、弱い音ほど柔らかくしている。
  * - ビブラート: 指で弦長を揺らす。鳴り始めてしばらくしてからかかる。胴の共鳴を通ることで音量と音色も揺れる。
  * - 胴: 共鳴（空気の共鳴、表板・裏板の共鳴、駒の山）を並列の共振フィルターで表す。
- *   バイオリンは、その上に幅の狭い共鳴を密に重ねて、倍音ごとの強さの違いを作る。
+ *   その上に幅の狭い共鳴を密に重ねて、倍音ごとの強さの違いを作る。
  *
  * 摩擦の非線形で高い倍音が生じるので、弦と胴は出力の 2 倍のサンプリング周波数で計算する。
  */
@@ -76,7 +76,7 @@ export interface BowedInstrument {
   bodyScaleHigh: number;
   /**
    * 胴の細かい共鳴の強さ（0 でなし）。ビブラートで音程が揺れると、倍音が細かい山と谷を横切って、
-   * 倍音ごとに別々に強さが揺れる。いまはバイオリンだけに入れている。
+   * 倍音ごとに別々に強さが揺れる。
    */
   bodyDetail: number;
   /** 音色のローパスの遮断周波数の倍率。大きい楽器ほど暗い音にする。 */
@@ -103,7 +103,7 @@ export const BOWED_INSTRUMENTS = {
   viola: {
     bodyScaleLow: 0.82,
     bodyScaleHigh: 0.9,
-    bodyDetail: 0,
+    bodyDetail: 1,
     toneScale: 0.85,
     vibratoRate: 5.4,
     vibratoDepth: 0.0055,
@@ -113,7 +113,7 @@ export const BOWED_INSTRUMENTS = {
   cello: {
     bodyScaleLow: 0.38,
     bodyScaleHigh: 0.6,
-    bodyDetail: 0,
+    bodyDetail: 1,
     toneScale: 0.6,
     vibratoRate: 5.0,
     vibratoDepth: 0.005,
@@ -123,7 +123,7 @@ export const BOWED_INSTRUMENTS = {
   contrabass: {
     bodyScaleLow: 0.22,
     bodyScaleHigh: 0.45,
-    bodyDetail: 0,
+    bodyDetail: 1,
     toneScale: 0.45,
     vibratoRate: 4.6,
     vibratoDepth: 0.0035,
@@ -181,7 +181,7 @@ const BODY_MODES: ReadonlyArray<readonly [number, number, number, number]> = [
  * 胴の細かい共鳴。実際の胴は 1 kHz より上に共鳴が密に並び、倍音ごとに強さが数 dB ずつ違う。
  * 上の BODY_MODES はその大まかな形（山の包み）だけなので、その上に幅の狭い共鳴を重ねる。
  * 個々の周波数は実測ではなく、1 オクターブに FINE_PER_OCTAVE 本の間隔で、決まった乱数でずらして置く
- * （毎回同じ並びになる）。強さは、その周波数での大まかな形の強さに対する比で決める。
+ * （毎回同じ並びになる）。FINE_RANGE はバイオリンでの範囲で、ほかの楽器は大まかな共鳴と同じ倍率で下げる。強さは、その周波数での大まかな形の強さに対する比で決める。
  * 1 つおきに、大まかな形に強め合う向き（山。比は FINE_PEAK の範囲）と、打ち消す向き（谷。FINE_DIP の範囲）
  * で足す。谷の比は 1 に近づけない（近いと、その音だけ抜ける深い谷になる）。
  */
@@ -214,10 +214,14 @@ class Body {
     this.y1 = new Float64Array(size);
     this.y2 = new Float64Array(size);
 
-    BODY_MODES.forEach(([violinFreq, q, gain, pan], i) => {
-      // 700 Hz 以下は低い共鳴の倍率、2.8 kHz 以上は高い共鳴の倍率、その間はなめらかにつなぐ。
+    // バイオリンでの共鳴の周波数を、楽器の大きさに合わせて下げる。
+    // 700 Hz 以下は低い共鳴の倍率、2.8 kHz 以上は高い共鳴の倍率、その間はなめらかにつなぐ。
+    const scaled = (violinFreq: number): number => {
       const blend = Math.min(1, Math.max(0, Math.log2(violinFreq / 700) / 2));
-      const freq = violinFreq * (instrument.bodyScaleLow + (instrument.bodyScaleHigh - instrument.bodyScaleLow) * blend);
+      return violinFreq * (instrument.bodyScaleLow + (instrument.bodyScaleHigh - instrument.bodyScaleLow) * blend);
+    };
+    BODY_MODES.forEach(([violinFreq, q, gain, pan], i) => {
+      const freq = scaled(violinFreq);
       // 隣り合う共鳴の符号を変えて、間の周波数が打ち消し合って深い谷になるのを避ける。
       this.add(fs, freq, q, (i % 2 === 0 ? 1 : -1) * gain, pan);
     });
@@ -235,9 +239,9 @@ class Body {
     const step = 2 ** (1 / FINE_PER_OCTAVE);
     let center = FINE_RANGE[0];
     for (let n = 0; n < fineCount; n++, center *= step) {
-      const freq = center * step ** (0.8 * (random() - 0.5));
+      const freq = scaled(center * step ** (0.8 * (random() - 0.5)));
       // 高い共鳴ほど減衰が速い（幅が広い）。
-      const q = interp(freq, [[650, 60], [3000, 45], [9000, 30]]) * (0.8 + 0.4 * random());
+      const q = interp(center, [[650, 60], [3000, 45], [9000, 30]]) * (0.8 + 0.4 * random());
       const pan = 1.2 * (random() - 0.5);
       const peak = n % 2 === 0;
       const range = peak ? FINE_PEAK : FINE_DIP;
