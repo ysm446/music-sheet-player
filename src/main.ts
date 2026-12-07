@@ -108,21 +108,37 @@ function engineKey(scoreName: string, partIndex: number): string {
 
 /** General MIDI のバイオリンとフィドルのプログラム番号。 */
 const VIOLIN_PROGRAMS = [40, 110];
+/** パート名からの判定。チェロ（violoncello / violoncelle）はバイオリンに含めない。 */
+const VIOLIN_NAME = /violin|violon(?!c)|geige|fiddle|ヴァイオリン|バイオリン/i;
+const PIANO_NAME = /piano|klavier|ピアノ/i;
 
-/** 物理モデルのある楽器（ピアノ系の音色 0〜7、バイオリン）のパートは、選択がなければ物理モデルで鳴らす。 */
-function defaultEngine(part: Part): Engine {
+/**
+ * 物理モデルのある楽器（ピアノ、バイオリン）のパートは、選択がなければ物理モデルで鳴らす。
+ * 楽器は、instrument-sound（例: strings.violin）、パート名、MIDI の音色番号の順に見て決める。
+ * MuseScore 4 の書き出しでは音色番号がどの楽器もピアノになることがあるので、音色番号は最後に見る。
+ */
+function defaultEngine(part: Part, sound: string): Engine {
   if (part.isDrum) return "soundfont";
+  if (sound) {
+    if (sound.startsWith("keyboard.piano")) return "piano";
+    if (sound.startsWith("strings.violin")) return "violin";
+    return "soundfont";
+  }
+  if (VIOLIN_NAME.test(part.name)) return "violin";
+  if (PIANO_NAME.test(part.name)) return "piano";
   if (part.program < 8) return "piano";
   if (VIOLIN_PROGRAMS.includes(part.program)) return "violin";
   return "soundfont";
 }
 
-function savedEngine(scoreName: string, part: Part): Engine {
+function savedEngine(scoreName: string, part: Part, sound: string): Engine {
   const saved = localStorage.getItem(engineKey(scoreName, part.index));
-  return saved !== null && saved in ENGINE_LABELS ? (saved as Engine) : defaultEngine(part);
+  return saved !== null && saved in ENGINE_LABELS ? (saved as Engine) : defaultEngine(part, sound);
 }
 
-function renderParts(perf: Performance, scoreName: string): void {
+function renderParts(perf: Performance, scoreName: string, partSounds: string[]): void {
+  // パート数が合わない場合は対応が取れないので、instrument-sound は使わない。
+  const sounds = partSounds.length === perf.parts.length ? partSounds : [];
   partsList.replaceChildren(
     ...perf.parts.map((part) => {
       const li = document.createElement("li");
@@ -142,7 +158,7 @@ function renderParts(perf: Performance, scoreName: string): void {
         for (const engine of Object.keys(ENGINE_LABELS) as Engine[]) {
           select.add(new Option(ENGINE_LABELS[engine], engine));
         }
-        select.value = savedEngine(scoreName, part);
+        select.value = savedEngine(scoreName, part, sounds[part.index] ?? "");
         player.setEngine(part.index, select.value as Engine);
         select.addEventListener("change", () => {
           const engine = select.value as Engine;
@@ -170,7 +186,7 @@ async function loadScore(file: ScoreFile): Promise<void> {
   performance = buildPerformance(osmd);
   osmd.cursor.show();
   player.setPerformance(performance);
-  renderParts(performance, file.name);
+  renderParts(performance, file.name, file.partSounds ?? []);
   seekInput.max = String(performance.totalTime);
   seekInput.value = "0";
   setupTempo(performance.initialBpm);

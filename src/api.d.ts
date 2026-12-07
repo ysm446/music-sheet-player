@@ -4,6 +4,8 @@ export interface ScoreFile {
   name: string;
   format: "xml" | "mxl";
   data: Uint8Array;
+  /** パートごとの楽器の種類（MusicXML の instrument-sound。例: strings.violin）。指定がなければ空文字。 */
+  partSounds: string[];
 }
 
 export interface SoundFontFile {

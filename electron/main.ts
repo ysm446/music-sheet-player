@@ -5,6 +5,7 @@ import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { inflateRawSync } from "node:zlib";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 
@@ -13,6 +14,8 @@ interface ScoreFile {
   name: string;
   format: "xml" | "mxl";
   data: Uint8Array;
+  /** パートごとの楽器の種類（MusicXML の instrument-sound。例: strings.violin）。指定がなければ空文字。 */
+  partSounds: string[];
 }
 
 interface SoundFontFile {
@@ -68,14 +71,56 @@ async function convertMscz(input: string): Promise<Uint8Array> {
   }
 }
 
+/** MXL（ZIP）から楽譜本体の MusicXML を取り出す。 */
+function extractMxl(data: Uint8Array): string | undefined {
+  const zip = Buffer.from(data.buffer, data.byteOffset, data.byteLength);
+  const end = zip.lastIndexOf(Buffer.from([0x50, 0x4b, 0x05, 0x06]));
+  if (end < 0) return undefined;
+  const count = zip.readUInt16LE(end + 10);
+  const entries = new Map<string, { method: number; size: number; offset: number }>();
+  let pos = zip.readUInt32LE(end + 16);
+  for (let i = 0; i < count && zip.readUInt32LE(pos) === 0x02014b50; i++) {
+    const nameLength = zip.readUInt16LE(pos + 28);
+    const name = zip.toString("utf8", pos + 46, pos + 46 + nameLength);
+    entries.set(name, { method: zip.readUInt16LE(pos + 10), size: zip.readUInt32LE(pos + 20), offset: zip.readUInt32LE(pos + 42) });
+    pos += 46 + nameLength + zip.readUInt16LE(pos + 30) + zip.readUInt16LE(pos + 32);
+  }
+  const read = (name: string): string | undefined => {
+    const entry = entries.get(name);
+    if (!entry) return undefined;
+    const start = entry.offset + 30 + zip.readUInt16LE(entry.offset + 26) + zip.readUInt16LE(entry.offset + 28);
+    const raw = zip.subarray(start, start + entry.size);
+    return (entry.method === 0 ? raw : inflateRawSync(raw)).toString("utf8");
+  };
+  // 楽譜本体の場所は META-INF/container.xml に書かれている。
+  const rootPath = /<rootfile\b[^>]*full-path="([^"]+)"/.exec(read("META-INF/container.xml") ?? "")?.[1];
+  const fallback = [...entries.keys()].find((n) => !n.startsWith("META-INF/") && /\.(musicxml|xml)$/i.test(n));
+  return read(rootPath ?? fallback ?? "");
+}
+
+/**
+ * パートごとの instrument-sound を、パート一覧の順に読み取る。
+ * MuseScore 4 の書き出しでは MIDI の音色番号が当てにならない（どの楽器もピアノの番号になることがある）ので、
+ * 楽器の判定にはこちらを使う。読み取れなくても楽譜は開けるよう、失敗時は空にする。
+ */
+function readPartSounds(data: Uint8Array, format: ScoreFile["format"]): string[] {
+  try {
+    const xml = format === "mxl" ? extractMxl(data) : Buffer.from(data.buffer, data.byteOffset, data.byteLength).toString("utf8");
+    const partList = /<part-list>([\s\S]*?)<\/part-list>/.exec(xml ?? "")?.[1] ?? "";
+    return [...partList.matchAll(/<score-part\b[\s\S]*?<\/score-part>/g)].map(
+      (part) => /<instrument-sound>\s*([^<]*?)\s*<\/instrument-sound>/.exec(part[0])?.[1] ?? "",
+    );
+  } catch {
+    return [];
+  }
+}
+
 async function loadScore(filePath: string): Promise<ScoreFile> {
   const ext = path.extname(filePath).toLowerCase();
   const name = path.basename(filePath);
-  if (ext === ".mscz") {
-    return { name, format: "mxl", data: await convertMscz(filePath) };
-  }
-  const data = new Uint8Array(await readFile(filePath));
-  return { name, format: ext === ".mxl" ? "mxl" : "xml", data };
+  const format = ext === ".mscz" || ext === ".mxl" ? "mxl" : "xml";
+  const data = ext === ".mscz" ? await convertMscz(filePath) : new Uint8Array(await readFile(filePath));
+  return { name, format, data, partSounds: readPartSounds(data, format) };
 }
 
 // ---- 最近開いたファイル ----
@@ -124,8 +169,11 @@ async function openScorePath(filePath: string): Promise<ScoreFile> {
 }
 
 async function showOpenScoreDialog(): Promise<string | undefined> {
+  // 最後に開いた楽譜のフォルダから始める。指定しないと Windows 任せになり、毎回同じ場所（ダウンロードなど）が開く。
+  const lastFolder = recentPaths.map((p) => path.dirname(p)).find((dir) => existsSync(dir));
   const options: Electron.OpenDialogOptions = {
     title: "楽譜を開く",
+    defaultPath: lastFolder,
     properties: ["openFile"],
     filters: [
       { name: "楽譜ファイル", extensions: ["mscz", "mxl", "musicxml", "xml"] },
