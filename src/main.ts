@@ -12,7 +12,6 @@ function $<T extends HTMLElement>(id: string): T {
   return el as T;
 }
 
-const openButton = $<HTMLButtonElement>("open");
 const playButton = $<HTMLButtonElement>("play");
 const stopButton = $<HTMLButtonElement>("stop");
 const seekInput = $<HTMLInputElement>("seek");
@@ -358,15 +357,6 @@ function showScoreError(error: unknown): void {
   const text = error instanceof Error ? error.message : String(error);
   showMessage(`楽譜を開けませんでした。\n${text}`, true);
 }
-
-openButton.addEventListener("click", async () => {
-  try {
-    const file = await window.api.openScore();
-    if (file) await loadScore(file);
-  } catch (error) {
-    showScoreError(error);
-  }
-});
 
 // メニュー（楽譜を開く / 最近開いたファイル）から開かれたとき
 window.api.onScoreLoading((name) => {

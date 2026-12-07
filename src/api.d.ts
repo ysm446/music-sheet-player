@@ -11,7 +11,6 @@ export interface ScoreFile {
 declare global {
   interface Window {
     api: {
-      openScore(): Promise<ScoreFile | null>;
       initialScore(): Promise<ScoreFile | null>;
       onScoreLoading(callback: (name: string) => void): void;
       onScoreLoaded(callback: (file: ScoreFile) => void): void;

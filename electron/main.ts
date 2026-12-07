@@ -278,11 +278,6 @@ function registerIpc(): void {
     const initial = initialScorePath();
     return initial ? openScorePath(initial) : null;
   });
-
-  ipcMain.handle("score:open", async (): Promise<ScoreFile | null> => {
-    const filePath = await showOpenScoreDialog();
-    return filePath ? openScorePath(filePath) : null;
-  });
 }
 
 function createWindow(): void {

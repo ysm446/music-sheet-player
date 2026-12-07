@@ -2,7 +2,6 @@ import { contextBridge, ipcRenderer } from "electron";
 
 // 画面（renderer）から使える API。型は src/api.d.ts に合わせる。
 contextBridge.exposeInMainWorld("api", {
-  openScore: () => ipcRenderer.invoke("score:open"),
   initialScore: () => ipcRenderer.invoke("score:initial"),
   // メニュー（最近開いたファイルなど）から楽譜が開かれたときの通知
   onScoreLoading: (callback: (name: string) => void) => {
