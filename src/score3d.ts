@@ -29,7 +29,7 @@ export interface Score3DColors {
 /**
  * 再生位置が通り過ぎた音符の見せ方。
  * float: 浮き上がって回りながら粒になって消える。fade: その場で粒になって消える。
- * dim: 消さずに薄くして残す。fall: 少し跳ねてから落ちていき、粒になって消える。
+ * dim: 消さずに薄くして残す。fall: 音符が少し跳ねてから落ちていき、粒になって消える（連桁やスラーはその場で消える）。
  */
 export const SCORE_3D_EFFECTS = ["float", "fade", "dim", "fall"] as const;
 export type Score3DEffect = (typeof SCORE_3D_EFFECTS)[number];
@@ -38,7 +38,8 @@ export type Score3DEffect = (typeof SCORE_3D_EFFECTS)[number];
 const KIND_STAFF = 0; // 五線
 const KIND_FIXED = 1; // 小節線、音部記号、調号、拍子記号、括弧
 const KIND_WIPE = 2; // 連桁、スラー、タイなどの横に長いもの。再生位置が通ったところから細くなって消える
-const KIND_FLOAT = 3; // 音符、休符、臨時記号など。浮き上がって回りながら消える
+const KIND_FLOAT = 3; // 加線などの小さい記号。音符と同じように浮き上がって消える（「跳ねて落ちる」では跳ねない）
+const KIND_NOTE = 4; // 音符、休符（符幹、符尾、臨時記号などを含む）。浮き上がって回りながら消える
 
 /** 奥行きの位置（SVG の単位。五線の線の間隔が 10）。重なる図形がちらつかないよう、種類ごとに少しずつ手前にする。 */
 const HEIGHT: Record<number, number> = {
@@ -46,6 +47,7 @@ const HEIGHT: Record<number, number> = {
   [KIND_FIXED]: 2,
   [KIND_WIPE]: 3,
   [KIND_FLOAT]: 4,
+  [KIND_NOTE]: 4,
 };
 /** 曲線 1 本を折れ線にするときの分割数。スラーやタイは長い曲線 2 本だけでできているので、細かく分ける。 */
 const CURVE_DIVISIONS = 6;
@@ -137,8 +139,8 @@ function buildGeometry(svgText: string): Built {
     const note = ancestorClass(node, NOTE_CLASS);
     const nodeId = node?.getAttribute("id") ?? "";
     let unit: Unit;
-    if (note?.getAttribute("id")) unit = unitFor(note.getAttribute("id")!, KIND_FLOAT);
-    else if (nodeId.endsWith("-stem")) unit = unitFor(nodeId.slice(0, -"-stem".length), KIND_FLOAT);
+    if (note?.getAttribute("id")) unit = unitFor(note.getAttribute("id")!, KIND_NOTE);
+    else if (nodeId.endsWith("-stem")) unit = unitFor(nodeId.slice(0, -"-stem".length), KIND_NOTE);
     else if (ancestorClass(node, STAFF_CLASS)) unit = unitFor(`#${serial++}`, KIND_STAFF);
     else if (ancestorClass(node, FIXED_CLASS)) unit = unitFor(`#${serial++}`, KIND_FIXED);
     else unit = unitFor(`#${serial++}`, KIND_WIPE);
@@ -193,7 +195,7 @@ function buildGeometry(svgText: string): Built {
     const centerX = unit.headMin <= unit.headMax ? (unit.headMin + unit.headMax) / 2 : (minX + maxX) / 2;
     const centerY = (minY + maxY) / 2;
     const centerZ = HEIGHT[unit.kind];
-    if (unit.kind === KIND_FLOAT && !key.startsWith("#")) noteX.set(key, centerX);
+    if (unit.kind === KIND_NOTE) noteX.set(key, centerX);
 
     const index = Math.floor(centerX / CHUNK_WIDTH);
     let chunk = chunks.get(index);
@@ -276,16 +278,18 @@ const VERTEX_SHADER = /* glsl */ `
         dim = 0.78 * p * p * (3.0 - 2.0 * p);
         pos = aPivot.xyz + rel;
       } else {
-        // 跳ねて落ちる: 少し跳ね上がってから、傾きながら落ちていき、途中から粒になって消える。
-        float p = clamp((d - 8.0) / 240.0, 0.0, 1.0);
-        fade = smoothstep(0.4, 1.0, p);
-        float drop = (130.0 + 60.0 * r1) * p - 520.0 * p * p;
-        if (isNote) {
+        // 跳ねて落ちる: 音符だけが、少し跳ね上がってから、傾きながら落ちていき、途中から粒になって消える。
+        // 連桁、スラー、加線などは動かさず、その場で粒になって消える。
+        if (kind > 3.5) {
+          float p = clamp((d - 8.0) / 240.0, 0.0, 1.0);
+          fade = smoothstep(0.4, 1.0, p);
+          float drop = (130.0 + 60.0 * r1) * p - 520.0 * p * p;
           rel = rotate(rel, vec3(0.0, 0.0, 1.0), (r1 - 0.5) * 5.0 * p);
           pos = aPivot.xyz + rel + vec3((r2 - 0.5) * 36.0 * p, drop, 0.0);
         } else {
-          // 横に長いものは、通ったところから順に落ちる（しなって崩れるように見える）。
-          pos = aPivot.xyz + rel + vec3(0.0, 150.0 * p - 520.0 * p * p, 0.0);
+          float p = clamp((d - 14.0) / 70.0, 0.0, 1.0);
+          fade = p * p * (3.0 - 2.0 * p);
+          pos = aPivot.xyz + rel;
         }
       }
     }
