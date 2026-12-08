@@ -9,8 +9,8 @@ export interface Theme {
   dark: boolean;
   /** style.css が使う変数（--bg など）。 */
   vars: Record<string, string>;
-  /** 楽譜: 音符・記号・文字の色と、五線の色。背景は vars の --score-bg。 */
-  score: { music: string; staffLine: string };
+  /** 楽譜: 音符・記号・文字の色と、五線の色、再生位置の帯の色と濃さ（0〜1）。背景は vars の --score-bg。 */
+  score: { music: string; staffLine: string; cursor: string; cursorAlpha: number };
   visual: VisualColors;
 }
 
@@ -31,7 +31,7 @@ export const THEMES = {
       "--accent": "#2f6fd0",
       "--error": "#b00020",
     },
-    score: { music: "#000000", staffLine: "#000000" },
+    score: { music: "#000000", staffLine: "#000000", cursor: "#2f6fd0", cursorAlpha: 0.22 },
     visual: {
       strings: ["#7c3aed", "#0d9488", "#b45309", "#c2410c", "#be185d"],
       guide: "rgba(71, 85, 105, 0.14)",
@@ -56,7 +56,7 @@ export const THEMES = {
       "--accent": "#3b6ea5",
       "--error": "#b3402f",
     },
-    score: { music: "#23262c", staffLine: "#b3afa7" },
+    score: { music: "#23262c", staffLine: "#b3afa7", cursor: "#3b6ea5", cursorAlpha: 0.22 },
     visual: {
       strings: ["#6d4fc4", "#1f8a80", "#b0761a", "#c05a2e", "#b34a78"],
       guide: "rgba(90, 86, 78, 0.14)",
@@ -81,7 +81,7 @@ export const THEMES = {
       "--accent": "#7fb0e6",
       "--error": "#f08a7c",
     },
-    score: { music: "#e1e4ec", staffLine: "#5d6470" },
+    score: { music: "#e1e4ec", staffLine: "#5d6470", cursor: "#7fb0e6", cursorAlpha: 0.25 },
     visual: {
       strings: ["#a78bfa", "#2dd4bf", "#fbbf24", "#fb923c", "#f472b6"],
       guide: "rgba(148, 163, 184, 0.12)",
@@ -106,7 +106,7 @@ export const THEMES = {
       "--accent": "#9a5b3c",
       "--error": "#a23b2a",
     },
-    score: { music: "#4a3b2c", staffLine: "#a8997e" },
+    score: { music: "#4a3b2c", staffLine: "#a8997e", cursor: "#9a5b3c", cursorAlpha: 0.25 },
     visual: {
       strings: ["#6d4fa3", "#2f7f73", "#9a6a12", "#b4532a", "#a03e63"],
       guide: "rgba(110, 90, 60, 0.16)",

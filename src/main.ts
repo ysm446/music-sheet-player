@@ -341,6 +341,10 @@ function applyTheme(id: ThemeId): void {
   const rules = osmd.EngravingRules;
   rules.applyDefaultColorMusic(theme.score.music);
   rules.StaffLineColor = theme.score.staffLine;
+  // 再生位置の帯。描き直しで作り直されるカーソルにも、いまあるカーソルにも同じ色を渡す。
+  const cursorOptions = { ...osmd.cursorsOptions[0], color: theme.score.cursor, alpha: theme.score.cursorAlpha };
+  osmd.cursorsOptions[0] = cursorOptions;
+  if (osmd.cursor) osmd.cursor.CursorOptions = cursorOptions;
   instrumentPanel.setColors(theme.visual);
   if (performance) {
     // 五線は楽譜の配置を計算するときに色が決まるので、計算からやり直す。
