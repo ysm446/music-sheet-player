@@ -38,3 +38,5 @@ dist-electron/
 samples/*
 !samples/test/
 !samples/vivaldi_summer_third_movement/
+
+docs/references/
