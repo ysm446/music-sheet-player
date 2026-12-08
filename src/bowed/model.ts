@@ -11,9 +11,11 @@
  *   行き来し、滑り速度が大きいほど摩擦が小さくなる。これにより弦がのこぎり波状に振動する（ヘルムホルツ運動）。
  *   2 つの状態のどちらも成り立つ場合は、いまの状態を保つ（フリードランダーの規則）。
  * - 音色と強弱: 実際の弦では、弓の圧力が弱いほど振動の角が丸くなり、音が柔らかくなる。
- *   このモデルの摩擦は切り替わりが常に鋭く、圧力や弦の損失を変えても音色がほとんど変わらない
+ *   このモデルの摩擦は切り替わりが常に鋭く、圧力や弦の損失、弓の位置を変えても音色がほとんど変わらない
  *   （毎周期、摩擦が角を鋭くし直す）。そこで、駒から胴に伝わる力にローパスをかけ、
  *   その遮断周波数を弾く強さに連動させて、弱い音ほど柔らかくしている。
+ * - 弓の位置: 音ごとに、強さとひと弓の長さから決める（bowPosition）。弱い音は指板寄り、強い音と長い音は駒寄り。
+ *   駒に寄せるほど弓を遅く動かし（音量は変わらない）、音色のローパスを明るくし、弓の毛が擦れる音を減らす。
  * - ビブラート: 指で弦長を揺らす。鳴り始めてしばらくしてからかかる。胴の共鳴を通ることで音量と音色も揺れる。
  * - 胴: 共鳴（空気の共鳴、表板・裏板の共鳴、駒の山）を並列の共振フィルターで表す。
  *   その上に幅の狭い共鳴を密に重ねて、倍音ごとの強さの違いを作る。
@@ -30,8 +32,32 @@ const BLOCK = 128;
 const MIN_KEY = 24;
 const MAX_KEY = 108;
 
-/** 弦長に対する弓の位置（駒から）。 */
+/** 弦長に対する弓の位置（駒から）の基準。弓の速さ（bowVelocity）と圧力（bowForce）は、この位置での値。 */
 const BOW_POSITION = 0.11;
+/**
+ * 音ごとの弓の位置。弱い音は指板寄り、強い音は駒寄りで弾く（BOW_POSITION_BY_VELOCITY。ベロシティ 80 で基準の位置）。
+ * 弦の振幅は「弓の速さ ÷ 弓の位置」に比例するので、駒に寄せるほど弓を遅くして、音量は変えない。
+ * 長い音は、その位置では弓の長さ（楽器ごとの bowLength）が足りなくなる。足りる速さになるところまで駒に寄せる。
+ * 位置は BOW_POSITION_MIN〜BOW_POSITION_MAX に収める（これより駒に寄せると、強い音で音程が下がって振動が乱れる）。
+ * 低い音（BOW_POSITION_MIN_BY_KEY）は、基準の位置より駒には寄せない（寄せると振動が荒れる）。
+ * 圧力は、基準の位置より駒に寄せたぶんだけ上げる（弓の位置に反比例。FORCE_BY_POSITION 乗）。実際の弦でも、
+ * 駒に近いほど強い圧力が要る。圧力を変えずに駒へ寄せると、1 周期に 2 回滑る振動になって基音が 10 dB ほど弱くなる音が
+ * 増えた。指板寄りでは圧力を下げない（下げると、低い音で同じ症状が増えた）。
+ *
+ * このモデルでは、弓の位置を変えても倍音の並びはほとんど変わらない（測ると ±1〜2 dB。弓の位置が節になる倍音が
+ * 少し弱くなるだけ）。実際の楽器では、駒に寄せて遅く重く弾くと振動の角が鋭くなって明るく詰まった音になり、
+ * 指板寄りで速く軽く弾くと息の混じった柔らかい音になる。そこで次の 2 つを弓の位置に連動させる。
+ * - 音色のローパス: その強さのふだんの位置より駒に寄せたぶん、遮断周波数を上げる（比の TONE_BY_POSITION 乗）。
+ *   ふだんの位置で弾く音の明るさは、これまでどおり強さだけで決まる。
+ * - 弓の毛が擦れる音: 弓の速さに比例させる（基準の位置からの比の HISS_BY_POSITION 乗）。
+ */
+const BOW_POSITION_BY_VELOCITY: Points = [[30, 0.15], [80, BOW_POSITION], [120, 0.09]];
+const BOW_POSITION_MIN = 0.085;
+const BOW_POSITION_MIN_BY_KEY: Points = [[59, BOW_POSITION], [66, BOW_POSITION_MIN]];
+const FORCE_BY_POSITION = 1;
+const BOW_POSITION_MAX = 0.15;
+const TONE_BY_POSITION = 1.5;
+const HISS_BY_POSITION = 1;
 /** 静止摩擦係数と動摩擦係数、摩擦が下がり始める滑り速度（m/s）。 */
 const MU_STATIC = 0.8;
 const MU_DYNAMIC = 0.3;
@@ -164,6 +190,8 @@ export interface BowedInstrument {
    */
   openStrings: readonly number[];
   fingerSpan: number;
+  /** ひと弓で使える弓の長さ（m）。長い音で弓の位置を決めるのに使う。 */
+  bowLength: number;
   /** 音域ごとの音量バランスの補正（出力を測って調整した値）。 */
   outGain: Points;
 }
@@ -181,6 +209,7 @@ export const BOWED_INSTRUMENTS = {
     lowestOpen: 55,
     openStrings: [55, 62, 69, 76],
     fingerSpan: 7,
+    bowLength: 0.55,
     outGain: [[55, 1.5], [60, 1], [84, 1], [100, 0.8]],
   },
   viola: {
@@ -195,6 +224,7 @@ export const BOWED_INSTRUMENTS = {
     lowestOpen: 48,
     openStrings: [48, 55, 62, 69],
     fingerSpan: 7,
+    bowLength: 0.55,
     outGain: [[48, 1.6], [54, 1.3], [57, 1], [96, 1]],
   },
   cello: {
@@ -209,6 +239,7 @@ export const BOWED_INSTRUMENTS = {
     lowestOpen: 36,
     openStrings: [36, 43, 50, 57],
     fingerSpan: 4,
+    bowLength: 0.5,
     outGain: [[36, 2.2], [45, 1.6], [51, 1], [84, 1]],
   },
   contrabass: {
@@ -224,6 +255,7 @@ export const BOWED_INSTRUMENTS = {
     lowestOpen: 28,
     openStrings: [28, 33, 38, 43],
     fingerSpan: 2,
+    bowLength: 0.45,
     outGain: [[24, 2.8], [34, 2.2], [42, 1.7], [50, 1.1], [56, 1], [72, 1]],
   },
 } as const satisfies Record<string, BowedInstrument>;
@@ -448,7 +480,7 @@ export interface StringParams {
   outGain: number;
 }
 
-export function computeStringParams(key: number, fs: number, instrument: BowedInstrument): StringParams {
+export function computeStringParams(key: number, fs: number, instrument: BowedInstrument, position = BOW_POSITION): StringParams {
   const f0 = 440 * 2 ** ((key - 69) / 12);
   const w = (2 * Math.PI * f0) / fs;
   // 高い弦ほど高域の損失が少ない（E 線は明るい）。低い音でも遮断周波数は下げない
@@ -460,7 +492,7 @@ export function computeStringParams(key: number, fs: number, instrument: BowedIn
   const loopGain = Math.min(0.999, 10 ** (-3 / (t60 * f0)) / lowpassGain(lossP, w));
 
   const period = fs / f0;
-  const bridgeDelay = Math.max(1, Math.round(BOW_POSITION * period));
+  const bridgeDelay = Math.max(1, Math.round(position * period));
   const nutDelay = Math.max(2, period - bridgeDelay - lowpassDelay(lossP, w));
   return {
     f0,
@@ -481,7 +513,24 @@ export function toneCutoff(velocity: number, f0: number, scale: number): number 
   return Math.max(1400 * scale * 2 ** (2.9 * v), 2.5 * f0);
 }
 
-/** MIDI ベロシティ（1〜127）を弓の速さ（m/s）にする。 */
+/** その強さの音を弾く、ふだんの弓の位置（弦長に対する割合。駒から）。 */
+function usualBowPosition(velocity: number, key: number): number {
+  return Math.min(BOW_POSITION_MAX, Math.max(interp(key, BOW_POSITION_MIN_BY_KEY), interp(velocity, BOW_POSITION_BY_VELOCITY)));
+}
+
+/**
+ * 音を弾く弓の位置（弦長に対する割合。駒から）。stroke はひと弓の長さ（秒。0 は不明）、bowLength は使える弓の長さ（m）。
+ * 長い音は、弓が足りる速さになるところまで、ふだんの位置より駒に寄せる。
+ */
+export function bowPosition(velocity: number, key: number, stroke: number, bowLength: number): number {
+  const usual = usualBowPosition(velocity, key);
+  if (!(stroke > 0)) return usual;
+  // 位置 x での弓の速さは bowVelocity × x / BOW_POSITION。stroke 秒で bowLength を使い切らない位置まで。
+  const reachable = (BOW_POSITION * bowLength) / (bowVelocity(velocity) * stroke);
+  return Math.max(interp(key, BOW_POSITION_MIN_BY_KEY), Math.min(usual, reachable));
+}
+
+/** MIDI ベロシティ（1〜127）を、基準の弓の位置（BOW_POSITION）での弓の速さ（m/s）にする。 */
 export function bowVelocity(velocity: number): number {
   const v = Math.min(127, Math.max(1, velocity)) / 127;
   return 0.04 + 0.6 * v ** 1.6;
@@ -559,6 +608,10 @@ class Voice {
   baseVel = 0;
   baseForce = 0;
   baseCutoff = 0;
+  /** 弓の位置（弦長に対する割合。駒から）。ひと弓の間は変えない。 */
+  position = BOW_POSITION;
+  /** 弓の毛が擦れる音の、弓の位置による倍率。 */
+  hissScale = 1;
   /** 弾き始めの噛みつきの強さ（0〜1）と、その音の弾き始めからのサンプル数。 */
   bite = 0;
   biteAge = 0;
@@ -664,8 +717,7 @@ export class BowedEngine implements InstrumentEngine {
   setPedal(): void {}
 
   noteOn(part: number, key: number, velocity: number, slurFrom?: number, duration?: number, bite = 0): void {
-    const sp = this.params.get(key);
-    if (!sp) return;
+    if (!this.params.has(key)) return;
     if (velocity <= 0) {
       this.noteOff(part, key);
       return;
@@ -681,6 +733,11 @@ export class BowedEngine implements InstrumentEngine {
     const fingered = previous && key !== slurFrom && Math.abs(key - previous.key) <= this.instrument.fingerSpan &&
       this.stringOf(key) === this.stringOf(previous.key) ? previous : undefined;
     let voice = fingered ?? this.voices.find((v) => v.active && v.kill === 0 && v.part === part && v.key === key);
+    // 弓の位置。スラーの途中の音は同じひと弓の続きなので、前の音の位置のまま弾く。鳴っている弦の弾き直しでも動かさない
+    // （弓の位置を変えると、弦の上の波の位置がずれる）。
+    const stroke = duration !== undefined && duration > 0 ? duration : 0;
+    const position = previous?.position ?? voice?.position ?? bowPosition(velocity, key, stroke, this.instrument.bowLength);
+    const sp = position === BOW_POSITION ? this.params.get(key)! : computeStringParams(key, this.fs, this.instrument, position);
     if (voice && voice === fingered) {
       this.moveFinger(voice, sp);
       voice.movedFrom ??= voice.key;
@@ -698,7 +755,10 @@ export class BowedEngine implements InstrumentEngine {
       voice.hissSeed = (voice.seed * 747796405 + 2891336453) >>> 0 || 1;
     }
     voice.sp = sp;
-    let cutoff = toneCutoff(velocity, sp.f0, this.instrument.toneScale);
+    voice.position = position;
+    // その強さのふだんの位置より駒に寄せて弾く音は、明るくする。
+    let cutoff = toneCutoff(velocity, sp.f0, this.instrument.toneScale) * Math.max(1, usualBowPosition(velocity, key) / position) ** TONE_BY_POSITION;
+    voice.hissScale = (position / BOW_POSITION) ** HISS_BY_POSITION;
     voice.released = false;
     voice.kill = 0;
     voice.quiet = 0;
@@ -712,7 +772,7 @@ export class BowedEngine implements InstrumentEngine {
       voice.driftPhase.set(previous.driftPhase);
     } else {
       voice.strokeAge = 0;
-      voice.stroke = duration !== undefined && duration > 0 ? duration * this.fs : 0;
+      voice.stroke = stroke * this.fs;
       voice.driftStep = [0.6 + 0.4 * this.random(voice), 1.7 + 0.9 * this.random(voice)].map((hz) => (2 * Math.PI * hz) / this.fs);
       for (let i = 0; i < voice.driftPhase.length; i++) voice.driftPhase[i] = 2 * Math.PI * this.random(voice);
     }
@@ -723,8 +783,9 @@ export class BowedEngine implements InstrumentEngine {
       if (key !== slurFrom && !fingered) voice.accent = 0;
     }
     voice.age = this.clock++;
-    voice.baseVel = bowVelocity(velocity);
-    voice.baseForce = bowForce(velocity, key);
+    // 駒に寄せるほど弓を遅くする（弦の振幅は変わらない）。基準の位置より駒に寄せたぶんは、圧力を上げる。
+    voice.baseVel = (bowVelocity(velocity) * position) / BOW_POSITION;
+    voice.baseForce = (bowForce(velocity, key) - BOW_FORCE_OFFSET) * Math.max(1, BOW_POSITION / position) ** FORCE_BY_POSITION + BOW_FORCE_OFFSET;
     voice.bowVelTarget = voice.baseVel;
     voice.forceTarget = voice.baseForce;
     voice.bite = Math.min(1, Math.max(0, bite)) * interp(key, BITE_BY_KEY);
@@ -1030,7 +1091,7 @@ export class BowedEngine implements InstrumentEngine {
     const hissCoef = 1 - Math.exp((-2 * Math.PI * HISS_CUTOFF * this.instrument.toneScale) / fs);
     // 弾き始めのかすれ。ひと弓の始まりからの時間で決める（スラーの途中の音は、ひと弓の続きなので強めない）。
     const hissLevel =
-      HISS_LEVEL * this.instrument.bowHiss * (1 + (HISS_ATTACK - 1) * Math.exp(-v.strokeAge / (HISS_ATTACK_TIME * fs)) + BITE_HISS * biting);
+      HISS_LEVEL * this.instrument.bowHiss * v.hissScale * (1 + (HISS_ATTACK - 1) * Math.exp(-v.strokeAge / (HISS_ATTACK_TIME * fs)) + BITE_HISS * biting);
     let fade = v.kill > 0 ? v.kill : 1;
     let accent = v.accent;
     const accentFall = 1 - Math.exp(-1 / (REBOW_FALL * fs));
