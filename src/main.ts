@@ -480,6 +480,26 @@ settingView3d.addEventListener("change", () => setView3d(settingView3d.checked))
     localStorage.setItem(FPS_LIMIT_KEY, settingFps.value);
   });
 }
+
+/** 3D 表示で、文字（練習番号、強弱、速度など）と運指を表示するかどうか。どちらも既定は表示。 */
+{
+  const settingLabels = $<HTMLInputElement>("setting-3d-labels");
+  const settingFingerings = $<HTMLInputElement>("setting-3d-fingerings");
+  const LABELS_KEY = "view-3d-labels";
+  const FINGERINGS_KEY = "view-3d-fingerings";
+  settingLabels.checked = localStorage.getItem(LABELS_KEY) !== "0";
+  settingFingerings.checked = localStorage.getItem(FINGERINGS_KEY) !== "0";
+  const apply = (): void => score3d.setTextVisible(settingLabels.checked, settingFingerings.checked);
+  apply();
+  settingLabels.addEventListener("change", () => {
+    apply();
+    localStorage.setItem(LABELS_KEY, settingLabels.checked ? "1" : "0");
+  });
+  settingFingerings.addEventListener("change", () => {
+    apply();
+    localStorage.setItem(FINGERINGS_KEY, settingFingerings.checked ? "1" : "0");
+  });
+}
 void updateView3d();
 
 // ---- 配色（テーマ） ----
