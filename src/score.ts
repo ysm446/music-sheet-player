@@ -1,4 +1,4 @@
-import type { Instrument, Note, OpenSheetMusicDisplay } from "opensheetmusicdisplay";
+import { ArticulationEnum, type Instrument, type Note, type OpenSheetMusicDisplay, type VoiceEntry } from "opensheetmusicdisplay";
 import { Dynamics } from "./dynamics";
 import { Pedals, type PedalEvent } from "./pedal";
 
@@ -16,6 +16,38 @@ export interface NoteEvent {
   /** 同じ声部のスラーでつながる前の音高と、次の音への受け渡し時刻。 */
   slurFrom?: number;
   slurUntil?: number;
+  /**
+   * 奏法の記号による音の長さ（音符の長さに対する割合）。記号がなければ省く（再生側の既定の長さ）。
+   * スタッカート 0.5、スタッカーティッシモとスピッカート 0.3、ポルタート（テヌート + スタッカート）0.75、テヌート 1。
+   */
+  length?: number;
+  /** アクセントの強さ（0〜1）。アクセント（>）0.7、マルカート（^）1、弱いアクセント 0.4。なければ省く。 */
+  accent?: number;
+}
+
+/** 奏法の記号から、音の長さの割合とアクセントの強さを決める。 */
+function readArticulations(voiceEntry: VoiceEntry): Pick<NoteEvent, "length" | "accent"> {
+  let staccato = 0;
+  let tenuto = false;
+  let portato = false;
+  let accent = 0;
+  for (const { articulationEnum: mark } of voiceEntry.Articulations) {
+    switch (mark) {
+      case ArticulationEnum.staccato: staccato = Math.max(staccato, 1); break;
+      case ArticulationEnum.staccatissimo:
+      case ArticulationEnum.spiccato: staccato = 2; break;
+      case ArticulationEnum.tenuto: tenuto = true; break;
+      case ArticulationEnum.detachedlegato: portato = true; break;
+      case ArticulationEnum.accent: accent = Math.max(accent, 0.7); break;
+      case ArticulationEnum.strongaccent:
+      case ArticulationEnum.invertedstrongaccent:
+      case ArticulationEnum.marcatoup:
+      case ArticulationEnum.marcatodown: accent = 1; break;
+      case ArticulationEnum.softaccent: accent = Math.max(accent, 0.4); break;
+    }
+  }
+  const length = portato || (tenuto && staccato === 1) ? 0.75 : staccato === 2 ? 0.3 : staccato === 1 ? 0.5 : tenuto ? 1 : undefined;
+  return { length, accent: accent > 0 ? accent : undefined };
 }
 
 /** 楽譜上の 1 パート（楽器）。 */
@@ -126,6 +158,9 @@ export function buildPerformance(osmd: OpenSheetMusicDisplay): Performance {
       const voice = voiceEntry.ParentVoice;
       const single = voiceEntry.Notes.length === 1;
       if (!single) slurs.delete(voice);
+      const articulation = readArticulations(voiceEntry);
+      // 短く切る音は、スラーの中でも次の音へつなげない（スラーの付いたスタッカートは、1 音ずつ区切って弾く）。
+      const detached = articulation.length !== undefined && articulation.length < 1;
 
       for (const note of voiceEntry.Notes) {
         if (note.isRest() || note.IsCueNote || !note.Pitch) continue;
@@ -145,7 +180,7 @@ export function buildPerformance(osmd: OpenSheetMusicDisplay): Performance {
         // 強弱は楽譜上の位置で決める（反復で戻っても同じ箇所は同じ強さ）
         const sourceTime = voiceEntry.ParentSourceStaffEntry.AbsoluteTimestamp.RealValue;
         const velocity = dynamics.velocityAt(partIndex, sourceTime);
-        const event: NoteEvent = { time: seconds, duration, key, velocity, partIndex };
+        const event: NoteEvent = { time: seconds, duration, key, velocity, partIndex, ...articulation };
         notes.push(event);
         if (single) {
           const span = slurs.get(voice);
@@ -160,7 +195,7 @@ export function buildPerformance(osmd: OpenSheetMusicDisplay): Performance {
               endSource = Math.max(endSource, slur.EndNote.getAbsoluteTimestamp().RealValue);
             }
           }
-          if (sourceTime + length <= endSource + 1e-6) {
+          if (sourceTime + length <= endSource + 1e-6 && !detached) {
             slurs.set(voice, { previous: event, nextSource: sourceTime + length, endSource });
           } else slurs.delete(voice);
         }

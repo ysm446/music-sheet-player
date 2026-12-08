@@ -22,6 +22,7 @@ interface QueuedNote {
   velocity: number;
   slurFrom?: number;
   duration?: number;
+  bite?: number;
 }
 
 const PEDAL = -1;
@@ -49,7 +50,7 @@ export function registerInstrument(name: string, createEngine: (sampleRate: numb
       const frame = "time" in message ? Math.round(message.time * sampleRate) : 0;
       switch (message.type) {
         case "note":
-          this.enqueue({ frame, on: message.on, part: message.part, key: message.key, velocity: message.velocity, slurFrom: message.slurFrom, duration: message.duration });
+          this.enqueue({ frame, on: message.on, part: message.part, key: message.key, velocity: message.velocity, slurFrom: message.slurFrom, duration: message.duration, bite: message.bite });
           break;
         case "pedal":
           this.enqueue({ frame, on: message.down, part: message.part, key: PEDAL, velocity: 0 });
@@ -79,7 +80,7 @@ export function registerInstrument(name: string, createEngine: (sampleRate: numb
         while (queue.length > 0 && queue[0].frame <= currentFrame + pos) {
           const note = queue.shift()!;
           if (note.key === PEDAL) this.engine.setPedal(note.part, note.on);
-          else if (note.on) this.engine.noteOn(note.part, note.key, note.velocity, note.slurFrom, note.duration);
+          else if (note.on) this.engine.noteOn(note.part, note.key, note.velocity, note.slurFrom, note.duration, note.bite);
           else this.engine.noteOff(note.part, note.key);
         }
         const next = queue.length > 0 ? Math.min(length, queue[0].frame - currentFrame) : length;

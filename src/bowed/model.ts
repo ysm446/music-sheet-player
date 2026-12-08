@@ -92,6 +92,22 @@ const HISS_CUTOFF = 1500;
 const HISS_ATTACK = 6;
 const HISS_ATTACK_TIME = 0.05;
 
+/**
+ * 弾き始めの噛みつき（アクセント、マルカート、スタッカートの頭）。弓を弦に食い込ませてから速く動かし始める。
+ * 発音のときに渡される強さ bite（0〜1）に応じて、弾き始めだけ弓の速さを 1 + BITE_DEPTH × bite 倍まで上げ、
+ * BITE_TIME 秒の速さで元に戻す。圧力（弓の速さとの比を保つ）と音色のローパスも連動するので、
+ * 頭が大きく明るくなり、すぐ元の強さに落ち着く。弓の動き出しも BITE_ATTACK × bite の割合だけ速くし、
+ * 弓の毛が擦れる音も頭だけ BITE_HISS × bite 倍ぶん足す。
+ * 低い音は、弓を急に速く強く動かすと振動が乱れて音程が下がるので、BITE_BY_KEY の割合に弱める。
+ * 強い音も、弓の速さが BITE_MAX_VELOCITY（m/s）を超えないところまでにする。
+ */
+const BITE_DEPTH = 1.1;
+const BITE_TIME = 0.07;
+const BITE_ATTACK = 0.5;
+const BITE_HISS = 4;
+const BITE_BY_KEY: Points = [[36, 0.3], [48, 0.5], [62, 1]];
+const BITE_MAX_VELOCITY = 0.72;
+
 /** 弓の速さに混ぜる揺らぎ（弓の毛のざらつき）。 */
 const BOW_NOISE = 0.04;
 
@@ -543,6 +559,9 @@ class Voice {
   baseVel = 0;
   baseForce = 0;
   baseCutoff = 0;
+  /** 弾き始めの噛みつきの強さ（0〜1）と、その音の弾き始めからのサンプル数。 */
+  bite = 0;
+  biteAge = 0;
   /** 手の揺らぎ: 2 つの波の速さ（rad/サンプル）と、揺らす対象ごとの位相。 */
   driftStep = [0, 0];
   driftPhase = new Float64Array(8);
@@ -644,7 +663,7 @@ export class BowedEngine implements InstrumentEngine {
   /** 擦弦楽器にペダルはない。 */
   setPedal(): void {}
 
-  noteOn(part: number, key: number, velocity: number, slurFrom?: number, duration?: number): void {
+  noteOn(part: number, key: number, velocity: number, slurFrom?: number, duration?: number, bite = 0): void {
     const sp = this.params.get(key);
     if (!sp) return;
     if (velocity <= 0) {
@@ -708,8 +727,10 @@ export class BowedEngine implements InstrumentEngine {
     voice.baseForce = bowForce(velocity, key);
     voice.bowVelTarget = voice.baseVel;
     voice.forceTarget = voice.baseForce;
+    voice.bite = Math.min(1, Math.max(0, bite)) * interp(key, BITE_BY_KEY);
+    voice.biteAge = 0;
     // 弱い音ほど、弓をゆっくり動かし始める。
-    let attack = interp(velocity, [[20, 0.07], [127, 0.025]]) * interp(key, ATTACK_BY_KEY);
+    let attack = interp(velocity, [[20, 0.07], [127, 0.025]]) * interp(key, ATTACK_BY_KEY) * (1 - BITE_ATTACK * voice.bite);
     if (this.violinSide) {
       // パートごとの調弦・座席は固定し、各運弓には小さな差だけを加える。
       // スケジューラの時刻は共有するので、速い連打やスラーの境目もずれない。
@@ -975,13 +996,17 @@ export class BowedEngine implements InstrumentEngine {
       0.6 * Math.sin(v.driftStep[0] * v.strokeAge + v.driftPhase[2 * target]) +
       0.4 * Math.sin(v.driftStep[1] * v.strokeAge + v.driftPhase[2 * target + 1]);
     const shape = strokeShape(v.strokeAge / fs, v.stroke / fs) * (1 + DRIFT_BOW * drift(0));
+    // 弾き始めの噛みつき（0 → なし）。
+    const biting = v.bite > 0 ? v.bite * Math.exp(-v.biteAge / (BITE_TIME * fs)) : 0;
+    const drive = Math.min(shape * (1 + BITE_DEPTH * biting), Math.max(shape, BITE_MAX_VELOCITY / v.baseVel));
     if (!v.released) {
-      v.bowVelTarget = v.baseVel * shape;
+      v.bowVelTarget = v.baseVel * drive;
       // 圧力は弓の速さに比例する部分だけを動かす。
-      v.forceTarget = (v.baseForce - BOW_FORCE_OFFSET) * shape * (1 + DRIFT_FORCE * drift(1)) + BOW_FORCE_OFFSET;
-      v.toneCoef = 1 - Math.exp((-2 * Math.PI * v.baseCutoff * shape ** SHAPE_TONE) / fs);
+      v.forceTarget = (v.baseForce - BOW_FORCE_OFFSET) * drive * (1 + DRIFT_FORCE * drift(1)) + BOW_FORCE_OFFSET;
+      v.toneCoef = 1 - Math.exp((-2 * Math.PI * v.baseCutoff * drive ** SHAPE_TONE) / fs);
     }
     v.strokeAge += count;
+    v.biteAge += count;
     const vibratoStep = ((2 * Math.PI * v.vibratoRate) / fs) * (1 + DRIFT_VIBRATO_RATE * drift(3));
     const vibratoStart = this.instrument.vibratoDelay * fs;
     // ビブラートは、弓がふくらむところで少し深くなる。
@@ -1005,7 +1030,7 @@ export class BowedEngine implements InstrumentEngine {
     const hissCoef = 1 - Math.exp((-2 * Math.PI * HISS_CUTOFF * this.instrument.toneScale) / fs);
     // 弾き始めのかすれ。ひと弓の始まりからの時間で決める（スラーの途中の音は、ひと弓の続きなので強めない）。
     const hissLevel =
-      HISS_LEVEL * this.instrument.bowHiss * (1 + (HISS_ATTACK - 1) * Math.exp(-v.strokeAge / (HISS_ATTACK_TIME * fs)));
+      HISS_LEVEL * this.instrument.bowHiss * (1 + (HISS_ATTACK - 1) * Math.exp(-v.strokeAge / (HISS_ATTACK_TIME * fs)) + BITE_HISS * biting);
     let fade = v.kill > 0 ? v.kill : 1;
     let accent = v.accent;
     const accentFall = 1 - Math.exp(-1 / (REBOW_FALL * fs));

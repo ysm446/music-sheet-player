@@ -28,6 +28,26 @@ const TICK_MS = 25;
 const START_DELAY = LOOKAHEAD + 0.1;
 /** 同じ音の連打が区切れて聞こえるよう、音の長さを少し縮める。 */
 const LEGATO = 0.95;
+/** スタッカートなどで短く切る音でも、これより短くはしない（秒。速い音符が聞こえなくならないように）。 */
+const SHORTEST = 0.08;
+/** アクセントの付いた音のベロシティを、アクセントの強さ（0〜1）× この割合だけ上げる（擦弦楽器以外）。 */
+const ACCENT_VELOCITY = 0.25;
+/**
+ * 擦弦楽器の弾き始めの噛みつき（0〜1）。アクセントはその強さ、短く切る音は長さの割合が
+ * 0.4 未満（スタッカーティッシモ）なら BITE_SHORT[0]、0.7 未満（スタッカート）なら BITE_SHORT[1]。
+ */
+const BITE_SHORT = [0.5, 0.35];
+
+/** 鳴らす長さ（曲の時間、秒）。奏法の記号があればその割合、なければ LEGATO。 */
+function soundingLength(n: NoteEvent): number {
+  if (n.length === undefined) return n.duration * LEGATO;
+  return Math.max(n.duration * n.length, Math.min(SHORTEST, n.duration * LEGATO));
+}
+
+function biteOf(n: NoteEvent): number {
+  const short = n.length === undefined ? 0 : n.length < 0.4 ? BITE_SHORT[0] : n.length < 0.7 ? BITE_SHORT[1] : 0;
+  return Math.max(n.accent ?? 0, short);
+}
 /** 試し弾き（止まっているときに楽譜をクリックして鳴らす音）の長さの範囲（秒）。 */
 const PREVIEW_MIN = 0.3;
 const PREVIEW_MAX = 1.5;
@@ -43,6 +63,9 @@ interface TimedEvent {
   slurFrom?: number;
   /** 発音のイベント: その音を弾くひと弓の長さ（曲の時間、秒）。 */
   stroke?: number;
+  /** 発音のイベント: アクセントの強さ（0〜1）と、擦弦楽器の弾き始めの噛みつき（0〜1）。 */
+  accent?: number;
+  bite?: number;
   bowedOnly?: boolean;
 }
 
@@ -162,13 +185,16 @@ export class Player {
         if (!next || next === last) break;
         last = next;
       }
-      return last.time + last.duration * LEGATO;
+      return last.time + soundingLength(last);
     };
     for (const n of performance.notes) {
       const stroke = strokeEnd(n) - n.time;
-      this.events.push({ time: n.time, on: true, key: n.key, velocity: n.velocity, partIndex: n.partIndex, slurFrom: n.slurFrom, stroke });
+      this.events.push({
+        time: n.time, on: true, key: n.key, velocity: n.velocity, partIndex: n.partIndex, slurFrom: n.slurFrom, stroke,
+        accent: n.accent, bite: biteOf(n) || undefined,
+      });
       const off = { on: false, key: n.key, velocity: 0, partIndex: n.partIndex };
-      this.events.push({ ...off, time: n.time + n.duration * LEGATO, bowedOnly: n.slurUntil === undefined ? undefined : false });
+      this.events.push({ ...off, time: n.time + soundingLength(n), bowedOnly: n.slurUntil === undefined ? undefined : false });
       if (n.slurUntil !== undefined) this.events.push({ ...off, time: n.slurUntil, bowedOnly: true });
     }
     for (const p of performance.pedals) {
@@ -309,11 +335,11 @@ export class Player {
   }
 
   /** パートの音源に、発音（on）または消音を送る。time は AudioContext の時刻。 */
-  private sendNote(partIndex: number, key: number, velocity: number, on: boolean, time: number, slurFrom?: number, duration?: number): void {
+  private sendNote(partIndex: number, key: number, velocity: number, on: boolean, time: number, slurFrom?: number, duration?: number, bite?: number): void {
     const part = this.performance?.parts[partIndex];
     // 打楽器の物理モデルはまだないので、鳴らさない。
     if (!part || part.isDrum) return;
-    this.post(this.getEngine(partIndex), { type: "note", on, part: partIndex, key, velocity, time, slurFrom, duration });
+    this.post(this.getEngine(partIndex), { type: "note", on, part: partIndex, key, velocity, time, slurFrom, duration, bite });
   }
 
   /** テンポ倍率（1 = 楽譜どおり）。再生中でも途切れずに切り替える。 */
@@ -381,8 +407,11 @@ export class Player {
         continue;
       }
       if (e.on && this.isSilent(e.partIndex)) continue;
-      if (e.bowedOnly !== undefined && e.bowedOnly !== (MODELS[this.getEngine(e.partIndex)].url === bowedProcessorUrl)) continue;
-      this.sendNote(e.partIndex, e.key, e.velocity, e.on, time, e.slurFrom, e.stroke === undefined ? undefined : e.stroke / this.rate);
+      const bowed = MODELS[this.getEngine(e.partIndex)].url === bowedProcessorUrl;
+      if (e.bowedOnly !== undefined && e.bowedOnly !== bowed) continue;
+      // アクセントは、擦弦楽器では弾き始めの噛みつきで付ける（音の頭だけ強い）。ほかの楽器は音を強くする。
+      const velocity = e.on && e.accent && !bowed ? Math.min(127, Math.round(e.velocity * (1 + ACCENT_VELOCITY * e.accent))) : e.velocity;
+      this.sendNote(e.partIndex, e.key, velocity, e.on, time, e.slurFrom, e.stroke === undefined ? undefined : e.stroke / this.rate, bowed ? e.bite : undefined);
     }
 
     if (this.position >= perf.totalTime + 0.5) {
