@@ -139,6 +139,15 @@ export interface BowedInstrument {
   vibratoDelay: number;
   /** 最低弦の開放の音高。これ以下の音は指で押さえないので、ビブラートをかけない。 */
   lowestOpen: number;
+  /**
+   * 開放弦の音高（低い順）。音は、その音が出せるいちばん高い弦で弾くものとする（指がナットに近い位置）。
+   * スラーの中で次の音が同じ弦で、手の届く範囲（fingerSpan 半音以内）なら指で弦長を変える。
+   * 別の弦か、それより大きな跳躍なら、次の音を弾き始める（前の音と短く入れ替える）。
+   * fingerSpan は、指で弦長を変えたあとの振動の落ち着き方を測って決めた。チェロとコントラバスは、
+   * 大きな跳躍を指で移ると、強い音で振動が 0.3 秒ほど乱れることがある。
+   */
+  openStrings: readonly number[];
+  fingerSpan: number;
   /** 音域ごとの音量バランスの補正（出力を測って調整した値）。 */
   outGain: Points;
 }
@@ -154,6 +163,8 @@ export const BOWED_INSTRUMENTS = {
     vibratoDepth: 0.008,
     vibratoDelay: 0.2,
     lowestOpen: 55,
+    openStrings: [55, 62, 69, 76],
+    fingerSpan: 7,
     outGain: [[55, 1.5], [60, 1], [84, 1], [100, 0.8]],
   },
   viola: {
@@ -166,6 +177,8 @@ export const BOWED_INSTRUMENTS = {
     vibratoDepth: 0.0055,
     vibratoDelay: 0.22,
     lowestOpen: 48,
+    openStrings: [48, 55, 62, 69],
+    fingerSpan: 7,
     outGain: [[48, 1.6], [54, 1.3], [57, 1], [96, 1]],
   },
   cello: {
@@ -178,6 +191,8 @@ export const BOWED_INSTRUMENTS = {
     vibratoDepth: 0.005,
     vibratoDelay: 0.25,
     lowestOpen: 36,
+    openStrings: [36, 43, 50, 57],
+    fingerSpan: 4,
     outGain: [[36, 2.2], [45, 1.6], [51, 1], [84, 1]],
   },
   contrabass: {
@@ -191,6 +206,8 @@ export const BOWED_INSTRUMENTS = {
     vibratoDelay: 0.3,
     // 4 弦の楽器の最低弦（E1）。5 弦の C1 までの音も開放として扱う。
     lowestOpen: 28,
+    openStrings: [28, 33, 38, 43],
+    fingerSpan: 2,
     outGain: [[24, 2.8], [34, 2.2], [42, 1.7], [50, 1.1], [56, 1], [72, 1]],
   },
 } as const satisfies Record<string, BowedInstrument>;
@@ -538,6 +555,8 @@ class Voice {
   /** 表示用: 発音から数えた振動の周期数と、次に弦の形を取り出す周期数。 */
   visualPhase = 0;
   visualNext = 0;
+  /** 表示用: 指で弦長を変えた直後だけ、変える前の音高（次に弦の形を取り出すときに伝える）。 */
+  movedFrom?: number;
 
   constructor(size: number) {
     this.nut = new Float32Array(size);
@@ -561,6 +580,7 @@ class Voice {
     this.quiet = 0;
     this.visualPhase = 0;
     this.visualNext = 0;
+    this.movedFrom = undefined;
   }
 }
 
@@ -637,8 +657,17 @@ export class BowedEngine implements InstrumentEngine {
     const previous = slurFrom === undefined ? undefined : this.voices.find((v) =>
       v.active && v.kill === 0 && v.part === part && v.key === slurFrom &&
       v.released && v.lift === Math.round(LIFT_DELAY * this.fs));
-    let voice = this.voices.find((v) => v.active && v.kill === 0 && v.part === part && v.key === key);
-    if (voice) {
+    // スラーで音高が変わるとき、次の音が同じ弦の手の届く範囲なら、弦を鳴らしたまま指で弦長を変える。
+    // そうでなければ、次の音を弾き始める（下の「別の弦に移ると…」）。
+    const fingered = previous && key !== slurFrom && Math.abs(key - previous.key) <= this.instrument.fingerSpan &&
+      this.stringOf(key) === this.stringOf(previous.key) ? previous : undefined;
+    let voice = fingered ?? this.voices.find((v) => v.active && v.kill === 0 && v.part === part && v.key === key);
+    if (voice && voice === fingered) {
+      this.moveFinger(voice, sp);
+      voice.movedFrom ??= voice.key;
+      voice.key = key;
+      voice.accentHold = 0;
+    } else if (voice) {
       voice.accentHold = previous ? 0 : Math.round(REBOW_HOLD * this.fs);
     } else {
       voice = this.allocate();
@@ -671,8 +700,8 @@ export class BowedEngine implements InstrumentEngine {
     if (previous) {
       voice.bowVel = previous.bowVel;
       voice.force = previous.force;
-      // 音高が変わると次の弦はまだ振動していない。前の音が減衰する間に新しい音を短く立ち上げる。
-      if (key !== slurFrom) voice.accent = 0;
+      // 別の弦に移る（または大きく跳躍する）と、次の弦はまだ振動していない。前の音が減衰する間に新しい音を短く立ち上げる。
+      if (key !== slurFrom && !fingered) voice.accent = 0;
     }
     voice.age = this.clock++;
     voice.baseVel = bowVelocity(velocity);
@@ -713,6 +742,43 @@ export class BowedEngine implements InstrumentEngine {
         v.forceTarget = 0;
         v.lift = Math.round(LIFT_DELAY * this.fs);
       }
+    }
+  }
+
+  /** その音を弾く弦（低い方から 0）。その音が出せるいちばん高い弦。最低弦より低い音は最低弦とする。 */
+  private stringOf(key: number): number {
+    const open = this.instrument.openStrings;
+    let string = 0;
+    while (string + 1 < open.length && open[string + 1] <= key) string++;
+    return string;
+  }
+
+  /**
+   * 指で弦長を変える（弦を鳴らしたまま、同じ弦の別の音に移る）。next は移った先の音の弦の設定。
+   * ナット側の遅延線には、弓から指へ向かう波（新しい半分）と、指で反射して弓へ戻る波（古い半分）が入っている。
+   * - 指を駒の側へ置く（音が上がる）: 新しい指より先にある波は、弓に戻らなくなるので捨てる。
+   *   新しい指と弓の間にある波だけを残して、戻る波を詰める。
+   * - 指をナットの側へ移す（音が下がる）: いままで指の先で止まっていた部分が加わる。
+   *   戻る波をそのぶん遅らせ、間は動いていない弦（0）にする。
+   * 弓の位置は、これまでどおり鳴っている弦長に対する割合で決める（弓〜駒の遅延も移った先の音の値になる）。
+   * 弓〜駒の遅延の中身は動かさない。弓をその場に残す形や、少しずつ寄せる形も試したが、
+   * 振動の落ち着き方は変わらなかった。
+   */
+  private moveFinger(v: Voice, next: StringParams): void {
+    const { nut } = v;
+    const mask = this.mask;
+    const last = v.write - 1;
+    const from = v.sp.nutDelay;
+    const to = next.nutDelay;
+    const shift = Math.round(Math.abs(to - from));
+    // 読み出しの補間が前後の点も使うので、遅延の長さより少し先まで動かす。
+    const end = Math.ceil(to) + 3;
+    if (to < from) {
+      for (let k = Math.ceil(to / 2); k <= end; k++) nut[(last - k) & mask] = nut[(last - k - shift) & mask];
+    } else {
+      const start = Math.floor(from / 2);
+      for (let k = end; k >= start + shift; k--) nut[(last - k) & mask] = nut[(last - k + shift) & mask];
+      for (let k = start; k < start + shift; k++) nut[(last - k) & mask] = 0;
     }
   }
 
@@ -814,7 +880,8 @@ export class BowedEngine implements InstrumentEngine {
       const tone = (v.toneCoef * v.toneCoef) / (1 - 2 * keep * Math.cos(w) + keep * keep);
       harmonics[k] = ((2 * Math.sqrt(re * re + im * im)) / samples) * tone * level;
     }
-    this.snapshots.push({ kind: "bowed", part: v.part, key: v.key, shape, frequency, harmonics, released: v.released });
+    this.snapshots.push({ kind: "bowed", part: v.part, key: v.key, movedFrom: v.movedFrom, shape, frequency, harmonics, released: v.released });
+    v.movedFrom = undefined;
   }
 
   private random(v: Voice): number {

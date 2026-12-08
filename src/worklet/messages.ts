@@ -20,6 +20,8 @@ export interface BowedSnapshot {
   kind: "bowed";
   part: number;
   key: number;
+  /** 指で弦長を変えて、同じ弦の別の音から移ってきた直後だけ、移る前の音高。 */
+  movedFrom?: number;
   /**
    * 弦の変位。駒（先頭）から指・ナット（末尾）まで等間隔に並べた点。両端は 0。
    * 音の高さによらず、弓の速さにほぼ比例する大きさにそろえてある。

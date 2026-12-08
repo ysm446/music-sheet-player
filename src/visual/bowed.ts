@@ -81,6 +81,14 @@ export class BowedView implements View {
         continue;
       }
       let note = this.sounding.get(snapshot.key);
+      // 指で弦長を変えて移ってきた音は、移る前の音と同じ弦に描く。
+      const moved = snapshot.movedFrom === undefined ? undefined : this.sounding.get(snapshot.movedFrom);
+      if (moved && moved !== note) {
+        this.sounding.delete(moved.key);
+        moved.key = snapshot.key;
+        this.sounding.set(snapshot.key, moved);
+        note = moved;
+      }
       if (!note) {
         const points = snapshot.shape.length;
         note = {
