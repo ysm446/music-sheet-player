@@ -20,4 +20,8 @@ contextBridge.exposeInMainWorld("api", {
     ipcRenderer.on("view:theme", (_event, id: string) => callback(id));
   },
   setTheme: (id: string) => ipcRenderer.send("view:theme-current", id),
+  // 設定（settings.json）。読むのは起動時の 1 回だけなので、返事を待つ形にしている。
+  loadSettings: (): unknown => ipcRenderer.sendSync("settings:load"),
+  setSetting: (key: string, value: string | null) => ipcRenderer.send("settings:set", key, value),
+  importSettings: (values: Record<string, string>) => ipcRenderer.send("settings:import", values),
 });

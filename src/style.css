@@ -233,6 +233,11 @@ input[type="range"]:disabled {
   margin-bottom: 6px;
 }
 
+/* 描き足した記号（src/score-marks.ts）のうち、設定で切ったもの。 */
+.hide-msp-spiccato .msp-spiccato {
+  display: none;
+}
+
 .setting > span {
   flex: 1;
 }

@@ -1,6 +1,6 @@
 import { app, BrowserWindow, dialog, ipcMain, Menu, type MenuItemConstructorOptions } from "electron";
 import { execFile } from "node:child_process";
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -145,6 +145,55 @@ async function clearRecent(): Promise<void> {
   await saveRecent();
 }
 
+// ---- 設定 ----
+// 画面の設定（テーマ、表示倍率、音量、パートごとの楽器など）は、ここでファイルに書く。
+// ブラウザの localStorage は、アプリを二重に起動したときなどに、まるごと作り直されて消えることがあった。
+
+const settingsFile = (): string => path.join(app.getPath("userData"), "settings.json");
+let settings: Record<string, string> = {};
+/** 設定のファイルがあったか。なければ、画面が localStorage の設定を引き継いで送ってくる。 */
+let settingsExist = false;
+let settingsTimer: NodeJS.Timeout | undefined;
+
+function loadSettings(): void {
+  if (!existsSync(settingsFile())) return;
+  settingsExist = true;
+  try {
+    const parsed = (JSON.parse(readFileSync(settingsFile(), "utf8")) as { values?: unknown }).values;
+    if (parsed && typeof parsed === "object") {
+      settings = Object.fromEntries(Object.entries(parsed).filter((entry): entry is [string, string] => typeof entry[1] === "string"));
+    }
+  } catch (error) {
+    // 読めないファイルは、上書きする前に取っておく。
+    console.error("設定を読めませんでした", error);
+    try {
+      renameSync(settingsFile(), `${settingsFile()}.broken`);
+    } catch {
+      // 取っておけなくても、起動は続ける。
+    }
+  }
+}
+
+/** 設定を書く。書いている途中で止まってもファイルが壊れないよう、別の名前で書いてから入れ替える。 */
+function saveSettings(): void {
+  clearTimeout(settingsTimer);
+  settingsTimer = undefined;
+  try {
+    const temporary = `${settingsFile()}.tmp`;
+    writeFileSync(temporary, JSON.stringify({ version: 1, values: settings }, null, 2), "utf8");
+    renameSync(temporary, settingsFile());
+    settingsExist = true;
+  } catch (error) {
+    console.error("設定を保存できませんでした", error);
+  }
+}
+
+/** スライダーを動かしている間は続けて変わるので、少し待ってからまとめて書く。 */
+function scheduleSaveSettings(): void {
+  clearTimeout(settingsTimer);
+  settingsTimer = setTimeout(saveSettings, 300);
+}
+
 /** 楽譜を読み込み、成功したら最近開いたファイルに加える。 */
 async function openScorePath(filePath: string): Promise<ScoreFile> {
   const file = await loadScore(filePath);
@@ -261,10 +310,12 @@ function buildMenu(): void {
 const SCORE_EXTENSIONS = [".mscz", ".mxl", ".musicxml", ".xml"];
 
 /** コマンドライン引数で渡された楽譜ファイル（例: electron . path/to/score.mscz）。 */
-function initialScorePath(): string | undefined {
-  return process.argv
+function initialScorePath(argv: string[], workingDirectory = process.cwd()): string | undefined {
+  return argv
     .slice(1)
-    .find((arg) => SCORE_EXTENSIONS.includes(path.extname(arg).toLowerCase()) && existsSync(arg));
+    .filter((arg) => SCORE_EXTENSIONS.includes(path.extname(arg).toLowerCase()))
+    .map((arg) => path.resolve(workingDirectory, arg))
+    .find((arg) => existsSync(arg));
 }
 
 function registerIpc(): void {
@@ -274,8 +325,25 @@ function registerIpc(): void {
     buildMenu();
   });
 
+  ipcMain.on("settings:load", (event) => {
+    event.returnValue = { values: settings, exists: settingsExist };
+  });
+  ipcMain.on("settings:set", (_event, key: unknown, value: unknown) => {
+    if (typeof key !== "string") return;
+    if (typeof value === "string") settings[key] = value;
+    else delete settings[key];
+    scheduleSaveSettings();
+  });
+  ipcMain.on("settings:import", (_event, values: unknown) => {
+    if (settingsExist || !values || typeof values !== "object") return;
+    for (const [key, value] of Object.entries(values)) {
+      if (typeof value === "string" && !(key in settings)) settings[key] = value;
+    }
+    saveSettings();
+  });
+
   ipcMain.handle("score:initial", async (): Promise<ScoreFile | null> => {
-    const initial = initialScorePath();
+    const initial = initialScorePath(process.argv);
     return initial ? openScorePath(initial) : null;
   });
 }
@@ -306,9 +374,27 @@ function createWindow(): void {
   }
 }
 
-app.whenReady().then(async () => {
-  await loadRecent();
-  buildMenu();
-  createWindow();
-});
-app.on("window-all-closed", () => app.quit());
+// 二重に起動させない。2 つ目は、開いているウインドウを前に出して（楽譜が指定されていれば、それを開いて）終わる。
+// 同じ保存先を 2 つのアプリが使うと、設定などが壊れる。
+if (!app.requestSingleInstanceLock()) {
+  app.quit();
+} else {
+  app.on("second-instance", (_event, argv, workingDirectory) => {
+    const win = mainWindow;
+    if (!win) return;
+    if (win.isMinimized()) win.restore();
+    win.focus();
+    void openFromMenu(initialScorePath(argv, workingDirectory));
+  });
+  app.whenReady().then(async () => {
+    loadSettings();
+    await loadRecent();
+    buildMenu();
+    createWindow();
+  });
+  // 待っている書き込みがあれば、終わる前に書く。
+  app.on("before-quit", () => {
+    if (settingsTimer) saveSettings();
+  });
+  app.on("window-all-closed", () => app.quit());
+}

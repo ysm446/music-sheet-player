@@ -3,6 +3,8 @@ import type { ScoreFile } from "./api";
 import { Player, type Engine } from "./player";
 import { buildPerformance, type Part, type Performance, type Step } from "./score";
 import { Score3D, SCORE_3D_EFFECTS, type Score3DEffect } from "./score3d";
+import { drawScoreMarks, markClass, SCORE_MARKS } from "./score-marks";
+import { settings } from "./settings";
 import { DEFAULT_THEME, isThemeId, THEMES, type ThemeId } from "./theme";
 import { InstrumentPanel, visualNote as visualNoteFor } from "./visual";
 import "./style.css";
@@ -43,7 +45,7 @@ const SOUND_SLIDERS: { id: string; storageKey: string; fallback: number; set: (p
 for (const { id, storageKey, fallback, set } of SOUND_SLIDERS) {
   const sliders = [$<HTMLInputElement>(id), $<HTMLInputElement>("setting-" + id)];
   const outputs = [$<HTMLOutputElement>(id + "-value"), $<HTMLOutputElement>(`setting-${id}-value`)];
-  const stored = localStorage.getItem(storageKey);
+  const stored = settings.getItem(storageKey);
   const saved = stored === null ? NaN : Number(stored);
   const apply = (value: number) => {
     for (const slider of sliders) slider.value = String(value);
@@ -54,11 +56,17 @@ for (const { id, storageKey, fallback, set } of SOUND_SLIDERS) {
   for (const slider of sliders) {
     slider.addEventListener("input", () => {
       apply(slider.valueAsNumber);
-      localStorage.setItem(storageKey, sliders[0].value);
+      settings.setItem(storageKey, sliders[0].value);
     });
   }
 }
 let performance: Performance | undefined;
+
+/** 楽譜を描く。OSMD が描かない記号（スピッカートの印など）は、描くたびに描き足す。 */
+function renderScore(): void {
+  osmd.render();
+  drawScoreMarks(osmd, scoreEl);
+}
 let seeking = false;
 
 // ---- 左の欄の幅 ----
@@ -77,14 +85,14 @@ function setPartsWidth(width: number): void {
 
 /** 幅を保存し、楽譜を新しい幅に合わせて描き直す。 */
 function commitPartsWidth(): void {
-  localStorage.setItem(PARTS_WIDTH_KEY, String(partsPane.offsetWidth));
+  settings.setItem(PARTS_WIDTH_KEY, String(partsPane.offsetWidth));
   if (performance) {
-    osmd.render();
+    renderScore();
     osmd.cursor.update();
   }
 }
 
-setPartsWidth(Number(localStorage.getItem(PARTS_WIDTH_KEY)) || DEFAULT_PARTS_WIDTH);
+setPartsWidth(Number(settings.getItem(PARTS_WIDTH_KEY)) || DEFAULT_PARTS_WIDTH);
 
 partsResizer.addEventListener("pointerdown", (event) => {
   if (event.button !== 0) return;
@@ -120,7 +128,7 @@ player.onVisual = (snapshots) => instrumentPanel.push(snapshots);
 
 const settingVisual = $<HTMLInputElement>("setting-visual");
 const VISUAL_OPEN_KEY = "visual-open";
-let visualOpen = localStorage.getItem(VISUAL_OPEN_KEY) !== "0";
+let visualOpen = settings.getItem(VISUAL_OPEN_KEY) !== "0";
 
 /** パネルの開閉・表示するパート・そのパートの音源に合わせて、表示と音源からのデータの送信を切り替える。 */
 function updateVisual(): void {
@@ -149,7 +157,7 @@ function setupVisualParts(perf: Performance): void {
 
 function setVisualOpen(open: boolean): void {
   visualOpen = open;
-  localStorage.setItem(VISUAL_OPEN_KEY, open ? "1" : "0");
+  settings.setItem(VISUAL_OPEN_KEY, open ? "1" : "0");
   updateVisual();
 }
 visualToggle.addEventListener("click", () => setVisualOpen(!visualOpen));
@@ -175,12 +183,12 @@ for (let percent = MIN_ZOOM * 100; percent <= MAX_ZOOM * 100 + 0.5; percent += Z
 }
 settingZoom.addEventListener("change", () => setZoom(Number(settingZoom.value)));
 
-let zoom = clampZoom(Number(localStorage.getItem(ZOOM_KEY)) || DEFAULT_ZOOM);
+let zoom = clampZoom(Number(settings.getItem(ZOOM_KEY)) || DEFAULT_ZOOM);
 osmd.Zoom = zoom;
 
 function setZoom(value: number): void {
   zoom = clampZoom(value);
-  localStorage.setItem(ZOOM_KEY, String(zoom));
+  settings.setItem(ZOOM_KEY, String(zoom));
   zoomLabel.textContent = `${Math.round(zoom * 100)}%`;
   settingZoom.value = String(zoom);
   zoomOutButton.disabled = zoom <= MIN_ZOOM;
@@ -188,7 +196,7 @@ function setZoom(value: number): void {
   if (osmd.Zoom === zoom) return;
   osmd.Zoom = zoom;
   if (performance) {
-    osmd.render();
+    renderScore();
     osmd.cursor.update();
   }
 }
@@ -290,7 +298,7 @@ function defaultEngine(part: Part, sound: string): Engine {
 }
 
 function savedEngine(scoreName: string, part: Part, sound: string): Engine {
-  const saved = localStorage.getItem(engineKey(scoreName, part.index));
+  const saved = settings.getItem(engineKey(scoreName, part.index));
   return saved !== null && saved in ENGINE_LABELS ? (saved as Engine) : defaultEngine(part, sound);
 }
 
@@ -354,9 +362,9 @@ function renderParts(perf: Performance, scoreName: string, partSounds: string[])
         select.addEventListener("change", () => {
           const engine = select.value as Engine;
           player.setEngine(part.index, engine);
-          localStorage.setItem(engineKey(scoreName, part.index), engine);
+          settings.setItem(engineKey(scoreName, part.index), engine);
           // 左右の位置を自分で決めていなければ、新しい音源の既定の位置にする。
-          if (localStorage.getItem(panKey(scoreName, part.index)) === null) applyPan(defaultPan(engine, part.index));
+          if (settings.getItem(panKey(scoreName, part.index)) === null) applyPan(defaultPan(engine, part.index));
           updateVisual();
         });
         li.append(select);
@@ -377,14 +385,14 @@ function renderParts(perf: Performance, scoreName: string, partSounds: string[])
           panValue.value = panLabel(pan.valueAsNumber);
           player.setPan(part.index, pan.valueAsNumber / 100);
         };
-        const savedPan = localStorage.getItem(panKey(scoreName, part.index));
+        const savedPan = settings.getItem(panKey(scoreName, part.index));
         applyPan(savedPan === null ? defaultPan(select.value as Engine, part.index) : Number(savedPan) || 0);
         pan.addEventListener("input", () => {
           applyPan(pan.valueAsNumber);
-          localStorage.setItem(panKey(scoreName, part.index), pan.value);
+          settings.setItem(panKey(scoreName, part.index), pan.value);
         });
         pan.addEventListener("dblclick", () => {
-          localStorage.removeItem(panKey(scoreName, part.index));
+          settings.removeItem(panKey(scoreName, part.index));
           applyPan(defaultPan(select.value as Engine, part.index));
         });
         panRow.append("左右", pan, panValue);
@@ -408,7 +416,7 @@ const VIEW_3D_KEY = "view-3d";
 const FPS_LIMIT_KEY = "view-3d-fps";
 const DEFAULT_FPS_LIMIT = "60";
 const SCORE_3D_HINT = "ドラッグ: 回転　ホイール: 拡大・縮小　ダブルクリック: 視点を戻す";
-let view3d = localStorage.getItem(VIEW_3D_KEY) === "1";
+let view3d = settings.getItem(VIEW_3D_KEY) === "1";
 /** いま開いている楽譜の中身。3D 表示に切り替えたときに、1 段の横長の楽譜を作るのに使う。 */
 let scoreSource: { content: string | Blob; name: string } | undefined;
 /** 3D 表示に読み込んである楽譜（scoreSource と同じなら、作り直さない）。 */
@@ -448,7 +456,7 @@ ${error instanceof Error ? error.message : String(error)}`;
 function setView3d(on: boolean): void {
   if (view3d === on) return;
   view3d = on;
-  localStorage.setItem(VIEW_3D_KEY, on ? "1" : "0");
+  settings.setItem(VIEW_3D_KEY, on ? "1" : "0");
   void updateView3d();
 }
 view2dButton.addEventListener("click", () => setView3d(false));
@@ -460,24 +468,24 @@ settingView3d.addEventListener("change", () => setView3d(settingView3d.checked))
   const settingEffect = $<HTMLSelectElement>("setting-effect");
   const EFFECT_KEY = "view-3d-effect";
   const isEffect = (value: string | null): value is Score3DEffect => (SCORE_3D_EFFECTS as readonly string[]).includes(value ?? "");
-  const saved = localStorage.getItem(EFFECT_KEY);
+  const saved = settings.getItem(EFFECT_KEY);
   settingEffect.value = isEffect(saved) ? saved : SCORE_3D_EFFECTS[0];
   score3d.setEffect(settingEffect.value as Score3DEffect);
   settingEffect.addEventListener("change", () => {
     if (!isEffect(settingEffect.value)) return;
     score3d.setEffect(settingEffect.value);
-    localStorage.setItem(EFFECT_KEY, settingEffect.value);
+    settings.setItem(EFFECT_KEY, settingEffect.value);
   });
 }
 
 /** 3D 表示で 1 秒に描く回数の上限（30 / 60 / 0 = 上限なし）。 */
 {
-  const saved = localStorage.getItem(FPS_LIMIT_KEY);
+  const saved = settings.getItem(FPS_LIMIT_KEY);
   settingFps.value = saved !== null && [...settingFps.options].some((option) => option.value === saved) ? saved : DEFAULT_FPS_LIMIT;
   score3d.setFpsLimit(Number(settingFps.value));
   settingFps.addEventListener("change", () => {
     score3d.setFpsLimit(Number(settingFps.value));
-    localStorage.setItem(FPS_LIMIT_KEY, settingFps.value);
+    settings.setItem(FPS_LIMIT_KEY, settingFps.value);
   });
 }
 
@@ -487,18 +495,52 @@ settingView3d.addEventListener("change", () => setView3d(settingView3d.checked))
   const settingFingerings = $<HTMLInputElement>("setting-3d-fingerings");
   const LABELS_KEY = "view-3d-labels";
   const FINGERINGS_KEY = "view-3d-fingerings";
-  settingLabels.checked = localStorage.getItem(LABELS_KEY) !== "0";
-  settingFingerings.checked = localStorage.getItem(FINGERINGS_KEY) !== "0";
-  const apply = (): void => score3d.setTextVisible(settingLabels.checked, settingFingerings.checked);
+  settingLabels.checked = settings.getItem(LABELS_KEY) !== "0";
+  settingFingerings.checked = settings.getItem(FINGERINGS_KEY) !== "0";
+  const apply = (): void => {
+    score3d.setLayerVisible("labels", settingLabels.checked);
+    score3d.setLayerVisible("fingerings", settingFingerings.checked);
+  };
   apply();
   settingLabels.addEventListener("change", () => {
     apply();
-    localStorage.setItem(LABELS_KEY, settingLabels.checked ? "1" : "0");
+    settings.setItem(LABELS_KEY, settingLabels.checked ? "1" : "0");
   });
   settingFingerings.addEventListener("change", () => {
     apply();
-    localStorage.setItem(FINGERINGS_KEY, settingFingerings.checked ? "1" : "0");
+    settings.setItem(FINGERINGS_KEY, settingFingerings.checked ? "1" : "0");
   });
+}
+
+/**
+ * 楽譜に描き足す記号（スピッカートの印など）を表示するかどうか。2D と 3D の両方に効く。どれも既定は表示。
+ * 項目は SCORE_MARKS から作るので、記号の種類を増やせば、ここにも並ぶ。
+ */
+{
+  const list = $<HTMLDivElement>("setting-marks");
+  for (const { id, label, title } of SCORE_MARKS) {
+    const storageKey = `score-mark:${id}`;
+    const row = document.createElement("label");
+    row.className = "setting";
+    const text = document.createElement("span");
+    text.textContent = label;
+    text.title = title;
+    const input = document.createElement("input");
+    input.type = "checkbox";
+    input.checked = settings.getItem(storageKey) !== "0";
+    row.append(text, input);
+    list.append(row);
+    const apply = (): void => {
+      // 2D は、楽譜の要素に付けたクラスで隠す（src/style.css）。
+      scoreEl.classList.toggle(`hide-${markClass(id)}`, !input.checked);
+      score3d.setLayerVisible(id, input.checked);
+    };
+    apply();
+    input.addEventListener("change", () => {
+      apply();
+      settings.setItem(storageKey, input.checked ? "1" : "0");
+    });
+  }
 }
 void updateView3d();
 
@@ -535,18 +577,18 @@ function applyTheme(id: ThemeId): void {
   if (performance) {
     // 五線は楽譜の配置を計算するときに色が決まるので、計算からやり直す。
     osmd.updateGraphic();
-    osmd.render();
+    renderScore();
     // 計算をやり直すとカーソルが隠れて先頭に戻る。表示し直せば、次の画面更新で再生位置へ進む。
     osmd.cursor.show();
   }
   settingTheme.value = id;
-  localStorage.setItem(THEME_KEY, id);
+  settings.setItem(THEME_KEY, id);
   // メニューの選択の印を合わせる。
   window.api.setTheme(id);
 }
 
 {
-  const saved = localStorage.getItem(THEME_KEY);
+  const saved = settings.getItem(THEME_KEY);
   applyTheme(isThemeId(saved) ? saved : DEFAULT_THEME);
 }
 window.api.onTheme((id) => {
@@ -573,7 +615,7 @@ async function loadScore(file: ScoreFile): Promise<void> {
       ? new Blob([file.data as BlobPart], { type: "application/vnd.recordare.musicxml" })
       : new TextDecoder().decode(file.data);
   await osmd.load(content, file.name);
-  osmd.render();
+  renderScore();
   performance = buildPerformance(osmd);
   osmd.cursor.show();
   scoreSource = { content, name: file.name };

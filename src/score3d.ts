@@ -8,7 +8,8 @@
  * 再生位置を戻したり、反復で前に戻ったりすると、その先の音符はまた現れる。
  *
  * 文字（練習番号、強弱、速度、運指など）は SVG の text 要素なので、1 枚の画像（canvas）に描いておき、それを貼った四角として置く。
- * 「文字」（練習番号とその枠、強弱、速度など）と「運指」は、それぞれ表示するかどうかを選べる。
+ * 「文字」（練習番号とその枠、強弱、速度など）、「運指」、描き足した記号（src/score-marks.ts。スピッカートの印など）は、
+ * 層（Score3DLayer）に分けてあり、それぞれ表示するかどうかを選べる。
  * 曲名、パート名、小節番号は描かない。
  */
 import { OpenSheetMusicDisplay } from "opensheetmusicdisplay";
@@ -16,6 +17,10 @@ import * as THREE from "three";
 import { OrbitControls } from "three/addons/controls/OrbitControls.js";
 import { SVGLoader } from "three/addons/loaders/SVGLoader.js";
 import type { Step } from "./score";
+import { drawScoreMarks, markClass, SCORE_MARKS, type ScoreMark } from "./score-marks";
+
+/** 表示するかどうかを選べる層。labels: 練習番号とその枠、強弱、速度などの文字。fingerings: 運指。ほかは、描き足した記号。 */
+export type Score3DLayer = "labels" | "fingerings" | ScoreMark;
 
 export interface Score3DColors {
   /** 音符・記号。 */
@@ -72,8 +77,10 @@ const FINGERING_REACH = 14;
 /** まとめて動かす図形（1 つの音符、1 本の連桁など）。 */
 interface Unit {
   kind: number;
-  /** 練習番号の枠など、「文字」と一緒に表示を切り替える図形。 */
-  label: boolean;
+  /** 表示を切り替える層。どの層でもなければ（いつも表示するなら）undefined。 */
+  layer?: Score3DLayer;
+  /** 描き足した記号が付いている音符（units のキー）。その音符と一緒に動かす。 */
+  parent?: string;
   positions: number[];
   indices: number[];
   /** 符頭の左右の端。音符の位置（再生位置が通る場所）を決める。 */
@@ -225,8 +232,8 @@ function buildLabels(svg: SVGSVGElement): { labels: Label[]; atlas: HTMLCanvasEl
 
 interface Built {
   chunks: THREE.BufferGeometry[];
-  /** 「文字」と一緒に表示を切り替える図形（練習番号の枠）。 */
-  labelChunks: THREE.BufferGeometry[];
+  /** 表示を切り替える層の図形（練習番号の枠、描き足した記号）。 */
+  layerChunks: { layer: Score3DLayer; geometry: THREE.BufferGeometry }[];
   /** 文字（練習番号、強弱、速度など）と、運指。画像を貼った四角。 */
   labelText: THREE.BufferGeometry | undefined;
   fingeringText: THREE.BufferGeometry | undefined;
@@ -243,7 +250,7 @@ function buildGeometry(svg: SVGSVGElement): Built {
   const units = new Map<string, Unit>();
   const unitFor = (key: string, kind: number): Unit => {
     let unit = units.get(key);
-    if (!unit) units.set(key, (unit = { kind, label: false, positions: [], indices: [], headMin: Infinity, headMax: -Infinity }));
+    if (!unit) units.set(key, (unit = { kind, positions: [], indices: [], headMin: Infinity, headMax: -Infinity }));
     return unit;
   };
 
@@ -254,13 +261,20 @@ function buildGeometry(svg: SVGSVGElement): Built {
     // 音符のグループの中の図形と、その音符の符幹（連桁の付く音符の符幹は、連桁のグループの中に描かれる）を 1 つにまとめる。
     const note = ancestorClass(node, NOTE_CLASS);
     const nodeId = node?.getAttribute("id") ?? "";
+    const classes = node?.getAttribute("class")?.split(/\s+/) ?? [];
+    const mark = SCORE_MARKS.find(({ id }) => classes.includes(markClass(id)))?.id;
     let unit: Unit;
-    if (note?.getAttribute("id")) unit = unitFor(note.getAttribute("id")!, KIND_NOTE);
+    if (mark && note?.getAttribute("id")) {
+      // 描き足した記号は、音符とは別のまとまりにして（表示を切り替えられるように）、音符と一緒に動かす。
+      unit = unitFor(`${note.getAttribute("id")}|${mark}`, KIND_NOTE);
+      unit.layer = mark;
+      unit.parent = note.getAttribute("id")!;
+    } else if (note?.getAttribute("id")) unit = unitFor(note.getAttribute("id")!, KIND_NOTE);
     else if (nodeId.endsWith("-stem")) unit = unitFor(nodeId.slice(0, -"-stem".length), KIND_NOTE);
     else if (ancestorClass(node, STAFF_CLASS)) unit = unitFor(`#${serial++}`, KIND_STAFF);
     else if (ancestorClass(node, FIXED_CLASS)) unit = unitFor(`#${serial++}`, KIND_FIXED);
     else unit = unitFor(`#${serial++}`, KIND_WIPE);
-    if (ancestorClass(node, LABEL_CLASS)) unit.label = true;
+    if (ancestorClass(node, LABEL_CLASS)) unit.layer = "labels";
 
     const z = HEIGHT[unit.kind];
     const divisions = ancestorClass(node, SLUR_CLASS) ? SLUR_DIVISIONS : CURVE_DIVISIONS;
@@ -291,9 +305,10 @@ function buildGeometry(svg: SVGSVGElement): Built {
   }
 
   // まとまりごとに、頂点と、回転や縮小の中心（pivot）をためる。
-  const chunks = new Map<string, { label: boolean; positions: number[]; pivots: number[]; indices: number[] }>();
+  const chunks = new Map<string, { layer: Score3DLayer | undefined; positions: number[]; pivots: number[]; indices: number[] }>();
   /** 音符の中心（x の順に並べる）。運指の数字を、近くの音符と一緒に動かすのに使う。 */
   const noteCenters: { x: number; y: number }[] = [];
+  const centers = new Map<string, { x: number; y: number }>();
   const noteX = new Map<string, number>();
   const bounds = new THREE.Box3();
   const point = new THREE.Vector3();
@@ -311,17 +326,20 @@ function buildGeometry(svg: SVGSVGElement): Built {
     let kind = unit.kind;
     if (kind === KIND_WIPE && maxX < firstNoteX) kind = KIND_FIXED;
     if (kind === KIND_WIPE && maxX - minX < WIPE_MIN_WIDTH) kind = KIND_FLOAT;
-    const centerX = unit.headMin <= unit.headMax ? (unit.headMin + unit.headMax) / 2 : (minX + maxX) / 2;
-    const centerY = (minY + maxY) / 2;
+    // 描き足した記号は、付いている音符の中心で動かす（units は足した順に並ぶので、音符が先に来る）。
+    const parent = unit.parent === undefined ? undefined : centers.get(unit.parent);
+    const centerX = parent ? parent.x : unit.headMin <= unit.headMax ? (unit.headMin + unit.headMax) / 2 : (minX + maxX) / 2;
+    const centerY = parent ? parent.y : (minY + maxY) / 2;
     const centerZ = HEIGHT[unit.kind];
-    if (unit.kind === KIND_NOTE) {
+    centers.set(key, { x: centerX, y: centerY });
+    if (unit.kind === KIND_NOTE && unit.parent === undefined) {
       noteX.set(key, centerX);
       noteCenters.push({ x: centerX, y: centerY });
     }
 
-    const index = `${Math.floor(centerX / CHUNK_WIDTH)}${unit.label ? "L" : ""}`;
+    const index = `${Math.floor(centerX / CHUNK_WIDTH)}|${unit.layer ?? ""}`;
     let chunk = chunks.get(index);
-    if (!chunk) chunks.set(index, (chunk = { label: unit.label, positions: [], pivots: [], indices: [] }));
+    if (!chunk) chunks.set(index, (chunk = { layer: unit.layer, positions: [], pivots: [], indices: [] }));
     const base = chunk.positions.length / 3;
     for (let i = 0; i < unit.positions.length; i += 3) {
       chunk.positions.push(unit.positions[i], unit.positions[i + 1], unit.positions[i + 2]);
@@ -386,7 +404,7 @@ function buildGeometry(svg: SVGSVGElement): Built {
   });
 
   const geometries: THREE.BufferGeometry[] = [];
-  const labelChunks: THREE.BufferGeometry[] = [];
+  const layerChunks: Built["layerChunks"] = [];
   for (const chunk of chunks.values()) {
     const geometry = new THREE.BufferGeometry();
     geometry.setAttribute("position", new THREE.Float32BufferAttribute(chunk.positions, 3));
@@ -395,9 +413,10 @@ function buildGeometry(svg: SVGSVGElement): Built {
     geometry.computeBoundingSphere();
     // 消えていく音符は元の位置から浮き上がったり落ちたりするので、描く／描かないの判定の範囲を広げておく。
     if (geometry.boundingSphere) geometry.boundingSphere.radius += 450;
-    (chunk.label ? labelChunks : geometries).push(geometry);
+    if (chunk.layer) layerChunks.push({ layer: chunk.layer, geometry });
+    else geometries.push(geometry);
   }
-  return { chunks: geometries, labelChunks, labelText, fingeringText, atlas, noteX, bounds };
+  return { chunks: geometries, layerChunks, labelText, fingeringText, atlas, noteX, bounds };
 }
 
 const VERTEX_SHADER = /* glsl */ `
@@ -535,12 +554,10 @@ export class Score3D {
   /** 文字（画像を貼った四角）用。uniform は material と同じものを使う。 */
   private readonly textMaterial: THREE.ShaderMaterial;
   private readonly meshes: THREE.Mesh[] = [];
-  /** 「文字」（練習番号とその枠、強弱、速度など）と「運指」の図形。表示を切り替える。 */
-  private readonly labelMeshes: THREE.Mesh[] = [];
-  private readonly fingeringMeshes: THREE.Mesh[] = [];
+  /** 表示を切り替える層の図形と、いま隠している層。 */
+  private readonly layerMeshes: { layer: Score3DLayer; mesh: THREE.Mesh }[] = [];
+  private readonly hiddenLayers = new Set<Score3DLayer>();
   private atlas: THREE.CanvasTexture | undefined;
-  private showLabels = true;
-  private showFingerings = true;
   /** 1 段の横長の楽譜を描くための、画面には見せない OSMD。 */
   private readonly layoutHost: HTMLDivElement;
   private layout: OpenSheetMusicDisplay | undefined;
@@ -639,6 +656,7 @@ export class Score3D {
     layout.EngravingRules.SheetMaximumWidth = 1e9;
     await layout.load(content, name);
     layout.render();
+    drawScoreMarks(layout, this.layoutHost);
     const svg = this.layoutHost.querySelector("svg");
     if (!svg) throw new Error("楽譜の SVG がありません");
     const built = buildGeometry(svg);
@@ -687,28 +705,30 @@ export class Score3D {
     });
     this.totalTime = totalTime;
 
-    const add = (geometry: THREE.BufferGeometry, material: THREE.Material, group?: THREE.Mesh[]): void => {
+    const add = (geometry: THREE.BufferGeometry, material: THREE.Material, layer?: Score3DLayer): THREE.Mesh => {
       const mesh = new THREE.Mesh(geometry, material);
       this.meshes.push(mesh);
-      group?.push(mesh);
+      if (layer) {
+        this.layerMeshes.push({ layer, mesh });
+        mesh.visible = !this.hiddenLayers.has(layer);
+      }
       this.scene.add(mesh);
+      return mesh;
     };
     for (const geometry of built.chunks) add(geometry, this.material);
-    for (const geometry of built.labelChunks) add(geometry, this.material, this.labelMeshes);
+    for (const { layer, geometry } of built.layerChunks) add(geometry, this.material, layer);
     if (built.atlas) {
       this.atlas = new THREE.CanvasTexture(built.atlas);
       this.atlas.anisotropy = this.renderer.capabilities.getMaxAnisotropy();
       this.textMaterial.uniforms.uAtlas.value = this.atlas;
-      for (const [geometry, group] of [[built.labelText, this.labelMeshes], [built.fingeringText, this.fingeringMeshes]] as const) {
+      for (const [geometry, layer] of [[built.labelText, "labels"], [built.fingeringText, "fingerings"]] as const) {
         if (!geometry) continue;
-        add(geometry, this.textMaterial, group);
         // 文字は曲の全体で 1 つにまとめてあるので、画面の外かどうかの判定はしない。板（再生位置）より後に描く。
-        const mesh = this.meshes[this.meshes.length - 1];
+        const mesh = add(geometry, this.textMaterial, layer);
         mesh.frustumCulled = false;
         mesh.renderOrder = 2;
       }
     }
-    this.applyTextVisibility();
     this.centerY = (min.y + max.y) / 2;
     this.height = Math.max(60, max.y - min.y);
     const margin = 60;
@@ -740,8 +760,7 @@ export class Score3D {
       mesh.geometry.dispose();
     }
     this.meshes.length = 0;
-    this.labelMeshes.length = 0;
-    this.fingeringMeshes.length = 0;
+    this.layerMeshes.length = 0;
     this.atlas?.dispose();
     this.atlas = undefined;
     this.textMaterial.uniforms.uAtlas.value = null;
@@ -796,17 +815,14 @@ export class Score3D {
     this.render();
   }
 
-  /** 文字（練習番号とその枠、強弱、速度など）と、運指を、それぞれ表示するかどうか。 */
-  setTextVisible(labels: boolean, fingerings: boolean): void {
-    this.showLabels = labels;
-    this.showFingerings = fingerings;
-    this.applyTextVisibility();
+  /** 層（文字、運指、描き足した記号）を表示するかどうか。 */
+  setLayerVisible(layer: Score3DLayer, visible: boolean): void {
+    if (visible) this.hiddenLayers.delete(layer);
+    else this.hiddenLayers.add(layer);
+    for (const entry of this.layerMeshes) {
+      if (entry.layer === layer) entry.mesh.visible = visible;
+    }
     this.render();
-  }
-
-  private applyTextVisibility(): void {
-    for (const mesh of this.labelMeshes) mesh.visible = this.showLabels;
-    for (const mesh of this.fingeringMeshes) mesh.visible = this.showFingerings;
   }
 
   /** 1 秒に描く回数の上限を決める。0 は上限なし（画面の更新に合わせる）。 */

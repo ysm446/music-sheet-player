@@ -20,6 +20,12 @@ declare global {
       onTheme(callback: (id: string) => void): void;
       /** いまのテーマをメニューに伝える（選択の印を合わせるため）。 */
       setTheme(id: string): void;
+      /** 保存してある設定をまとめて読む（起動時に 1 回。返事を待つ）。exists は、設定のファイルがあったかどうか。 */
+      loadSettings(): { values: Record<string, string>; exists: boolean };
+      /** 設定を 1 つ保存する。null は削除。 */
+      setSetting(key: string, value: string | null): void;
+      /** 設定のファイルがまだないときに、以前の保存先（localStorage）の設定を引き継ぐ。 */
+      importSettings(values: Record<string, string>): void;
     };
   }
 }
