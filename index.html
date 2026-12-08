@@ -28,6 +28,16 @@
         <span id="zoom-value">70%</span>
         <button id="zoom-in" type="button" class="small" title="楽譜を拡大 (Ctrl+=)">＋</button>
       </span>
+      <span class="view-mode" role="group" aria-label="楽譜の表示">
+        <button id="view-2d" type="button" class="small" aria-pressed="true" title="ふつうの楽譜で表示する">2D</button>
+        <button id="view-3d" type="button" class="small" aria-pressed="false" title="楽譜を 3D の空間に表示する（実験的）。通り過ぎた音符は消えていく">3D</button>
+      </span>
+      <button id="settings-open" type="button" class="small icon settings-open" title="設定" aria-label="設定" aria-haspopup="dialog">
+        <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z" />
+          <circle cx="12" cy="12" r="3" />
+        </svg>
+      </button>
     </header>
     <div class="body">
       <aside class="parts">
@@ -43,10 +53,15 @@
       </aside>
       <div id="parts-resizer" class="resizer" role="separator" aria-orientation="vertical" title="ドラッグで左の欄の幅を変える（ダブルクリックで元の幅）"></div>
       <div class="main-col">
-        <main id="score-wrap">
-          <div id="message" class="message">メニューの「ファイル → 楽譜を開く」（Ctrl+O）から .mscz / .mxl / .musicxml ファイルを選んでください。</div>
-          <div id="score"></div>
-        </main>
+        <div class="score-area">
+          <main id="score-wrap">
+            <div id="message" class="message">メニューの「ファイル → 楽譜を開く」（Ctrl+O）から .mscz / .mxl / .musicxml ファイルを選んでください。</div>
+            <div id="score"></div>
+          </main>
+          <div id="score-3d" class="score-3d" hidden>
+            <div id="score-3d-hint" class="score-3d-hint"></div>
+          </div>
+        </div>
         <section id="visual" class="visual" aria-label="楽器の動き">
           <header>
             <button id="visual-toggle" type="button" title="楽器の動きの表示を開く／閉じる" aria-expanded="true">▾ 楽器の動き</button>
@@ -57,6 +72,55 @@
         </section>
       </div>
     </div>
+    <dialog id="settings" class="settings" aria-labelledby="settings-title">
+      <header>
+        <h2 id="settings-title">設定</h2>
+        <button id="settings-close" type="button" class="settings-close" aria-label="設定を閉じる">×</button>
+      </header>
+      <section aria-labelledby="settings-view-title">
+        <h3 id="settings-view-title">表示</h3>
+        <label class="setting">
+          <span>テーマ</span>
+          <select id="setting-theme"></select>
+        </label>
+        <label class="setting">
+          <span>楽譜の表示倍率</span>
+          <select id="setting-zoom"></select>
+        </label>
+        <label class="setting">
+          <span>「楽器の動き」のパネルを開く</span>
+          <input id="setting-visual" type="checkbox" />
+        </label>
+      </section>
+      <section aria-labelledby="settings-3d-title">
+        <h3 id="settings-3d-title">3D 表示</h3>
+        <label class="setting">
+          <span>楽譜を 3D で表示する（実験的）</span>
+          <input id="setting-view-3d" type="checkbox" />
+        </label>
+        <label class="setting">
+          <span title="3D 表示で、1 秒に画面を描く回数の上限">FPS の上限</span>
+          <select id="setting-fps">
+            <option value="30">30 fps</option>
+            <option value="60">60 fps</option>
+            <option value="0">上限なし（画面の更新に合わせる）</option>
+          </select>
+        </label>
+      </section>
+      <section aria-labelledby="settings-acoustics-title">
+        <h3 id="settings-acoustics-title">空間音響</h3>
+        <label class="setting">
+          <span>コンサートホール</span>
+          <input id="setting-hall" type="range" min="0" max="100" value="0" />
+          <output id="setting-hall-value" for="setting-hall">0%</output>
+        </label>
+        <label class="setting">
+          <span>エコー</span>
+          <input id="setting-echo" type="range" min="0" max="100" value="0" />
+          <output id="setting-echo-value" for="setting-echo">0%</output>
+        </label>
+      </section>
+    </dialog>
     <script type="module" src="/src/main.ts"></script>
   </body>
 </html>

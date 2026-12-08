@@ -2,6 +2,7 @@ import { OpenSheetMusicDisplay, PointF2D } from "opensheetmusicdisplay";
 import type { ScoreFile } from "./api";
 import { Player, type Engine } from "./player";
 import { buildPerformance, type Part, type Performance, type Step } from "./score";
+import { Score3D } from "./score3d";
 import { DEFAULT_THEME, isThemeId, THEMES, type ThemeId } from "./theme";
 import { InstrumentPanel, visualNote as visualNoteFor } from "./visual";
 import "./style.css";
@@ -33,21 +34,24 @@ const osmd = new OpenSheetMusicDisplay(scoreEl, {
   followCursor: true,
 });
 const player = new Player();
+// 空間音響のスライダーは、左の欄と設定のウインドウの両方にある。どちらを動かしても、もう一方も同じ値にする。
 for (const effect of ["hall", "echo"] as const) {
-  const slider = $<HTMLInputElement>(effect);
-  const output = $<HTMLOutputElement>(effect + "-value");
+  const sliders = [$<HTMLInputElement>(effect), $<HTMLInputElement>("setting-" + effect)];
+  const outputs = [$<HTMLOutputElement>(effect + "-value"), $<HTMLOutputElement>(`setting-${effect}-value`)];
   const storageKey = "acoustics-" + effect;
   const saved = Number(localStorage.getItem(storageKey));
-  if (Number.isFinite(saved)) slider.value = String(saved);
-  const apply = () => {
-    output.value = slider.value + "%";
-    player.setEffect(effect, slider.valueAsNumber / 100);
+  const apply = (value: number) => {
+    for (const slider of sliders) slider.value = String(value);
+    for (const output of outputs) output.value = sliders[0].value + "%";
+    player.setEffect(effect, sliders[0].valueAsNumber / 100);
   };
-  apply();
-  slider.addEventListener("input", () => {
-    apply();
-    localStorage.setItem(storageKey, slider.value);
-  });
+  apply(Number.isFinite(saved) ? saved : 0);
+  for (const slider of sliders) {
+    slider.addEventListener("input", () => {
+      apply(slider.valueAsNumber);
+      localStorage.setItem(storageKey, sliders[0].value);
+    });
+  }
 }
 let performance: Performance | undefined;
 let seeking = false;
@@ -109,11 +113,13 @@ const visualNote = $<HTMLSpanElement>("visual-note");
 const instrumentPanel = new InstrumentPanel($<HTMLCanvasElement>("visual-canvas"));
 player.onVisual = (snapshots) => instrumentPanel.push(snapshots);
 
+const settingVisual = $<HTMLInputElement>("setting-visual");
 const VISUAL_OPEN_KEY = "visual-open";
 let visualOpen = localStorage.getItem(VISUAL_OPEN_KEY) !== "0";
 
 /** パネルの開閉・表示するパート・そのパートの音源に合わせて、表示と音源からのデータの送信を切り替える。 */
 function updateVisual(): void {
+  settingVisual.checked = visualOpen;
   visualSection.classList.toggle("collapsed", !visualOpen);
   visualToggle.textContent = `${visualOpen ? "▾" : "▸"} 楽器の動き`;
   visualToggle.setAttribute("aria-expanded", String(visualOpen));
@@ -136,11 +142,13 @@ function setupVisualParts(perf: Performance): void {
   updateVisual();
 }
 
-visualToggle.addEventListener("click", () => {
-  visualOpen = !visualOpen;
-  localStorage.setItem(VISUAL_OPEN_KEY, visualOpen ? "1" : "0");
+function setVisualOpen(open: boolean): void {
+  visualOpen = open;
+  localStorage.setItem(VISUAL_OPEN_KEY, open ? "1" : "0");
   updateVisual();
-});
+}
+visualToggle.addEventListener("click", () => setVisualOpen(!visualOpen));
+settingVisual.addEventListener("change", () => setVisualOpen(settingVisual.checked));
 visualPartSelect.addEventListener("change", updateVisual);
 updateVisual();
 
@@ -156,6 +164,12 @@ function clampZoom(value: number): number {
   return Math.round(Math.min(MAX_ZOOM, Math.max(MIN_ZOOM, value)) * 10) / 10;
 }
 
+const settingZoom = $<HTMLSelectElement>("setting-zoom");
+for (let percent = MIN_ZOOM * 100; percent <= MAX_ZOOM * 100 + 0.5; percent += ZOOM_STEP * 100) {
+  settingZoom.add(new Option(`${Math.round(percent)}%`, String(Math.round(percent) / 100)));
+}
+settingZoom.addEventListener("change", () => setZoom(Number(settingZoom.value)));
+
 let zoom = clampZoom(Number(localStorage.getItem(ZOOM_KEY)) || DEFAULT_ZOOM);
 osmd.Zoom = zoom;
 
@@ -163,6 +177,7 @@ function setZoom(value: number): void {
   zoom = clampZoom(value);
   localStorage.setItem(ZOOM_KEY, String(zoom));
   zoomLabel.textContent = `${Math.round(zoom * 100)}%`;
+  settingZoom.value = String(zoom);
   zoomOutButton.disabled = zoom <= MIN_ZOOM;
   zoomInButton.disabled = zoom >= MAX_ZOOM;
   if (osmd.Zoom === zoom) return;
@@ -327,9 +342,86 @@ function renderParts(perf: Performance, scoreName: string, partSounds: string[])
   );
 }
 
+// ---- 楽譜の 3D 表示（実験的） ----
+
+const view2dButton = $<HTMLButtonElement>("view-2d");
+const view3dButton = $<HTMLButtonElement>("view-3d");
+const score3dEl = $<HTMLDivElement>("score-3d");
+const score3dHint = $<HTMLDivElement>("score-3d-hint");
+const score3d = new Score3D(score3dEl, () => player.position);
+const settingView3d = $<HTMLInputElement>("setting-view-3d");
+const settingFps = $<HTMLSelectElement>("setting-fps");
+const VIEW_3D_KEY = "view-3d";
+const FPS_LIMIT_KEY = "view-3d-fps";
+const DEFAULT_FPS_LIMIT = "60";
+const SCORE_3D_HINT = "ドラッグ: 回転　ホイール: 拡大・縮小　ダブルクリック: 視点を戻す";
+let view3d = localStorage.getItem(VIEW_3D_KEY) === "1";
+/** いま開いている楽譜の中身。3D 表示に切り替えたときに、1 段の横長の楽譜を作るのに使う。 */
+let scoreSource: { content: string | Blob; name: string } | undefined;
+/** 3D 表示に読み込んである楽譜（scoreSource と同じなら、作り直さない）。 */
+let score3dSource: typeof scoreSource;
+
+/** 2D / 3D の表示を切り替える。3D の図形は、最初に 3D にしたときに作る。 */
+async function updateView3d(): Promise<void> {
+  view2dButton.setAttribute("aria-pressed", String(!view3d));
+  view3dButton.setAttribute("aria-pressed", String(view3d));
+  settingView3d.checked = view3d;
+  score3dEl.hidden = !view3d;
+  score3d.setActive(view3d);
+  if (!view3d) return;
+  const source = scoreSource;
+  if (!source || !performance) {
+    score3dHint.textContent = "楽譜を開くと表示されます";
+    return;
+  }
+  if (score3dSource === source) return;
+  score3dSource = source;
+  score3dHint.classList.remove("error");
+  score3dHint.textContent = "3D 表示を準備中…";
+  // 準備中の表示を出してから、重い処理を始める。
+  await new Promise((resolve) => setTimeout(resolve, 30));
+  try {
+    await score3d.load(source.content, source.name, performance.steps, performance.totalTime);
+    if (score3dSource === source) score3dHint.textContent = SCORE_3D_HINT;
+  } catch (error) {
+    if (score3dSource !== source) return;
+    score3d.clear();
+    score3dHint.classList.add("error");
+    score3dHint.textContent = `3D 表示を作れませんでした。
+${error instanceof Error ? error.message : String(error)}`;
+  }
+}
+
+function setView3d(on: boolean): void {
+  if (view3d === on) return;
+  view3d = on;
+  localStorage.setItem(VIEW_3D_KEY, on ? "1" : "0");
+  void updateView3d();
+}
+view2dButton.addEventListener("click", () => setView3d(false));
+view3dButton.addEventListener("click", () => setView3d(true));
+settingView3d.addEventListener("change", () => setView3d(settingView3d.checked));
+
+/** 3D 表示で 1 秒に描く回数の上限（30 / 60 / 0 = 上限なし）。 */
+{
+  const saved = localStorage.getItem(FPS_LIMIT_KEY);
+  settingFps.value = saved !== null && [...settingFps.options].some((option) => option.value === saved) ? saved : DEFAULT_FPS_LIMIT;
+  score3d.setFpsLimit(Number(settingFps.value));
+  settingFps.addEventListener("change", () => {
+    score3d.setFpsLimit(Number(settingFps.value));
+    localStorage.setItem(FPS_LIMIT_KEY, settingFps.value);
+  });
+}
+void updateView3d();
+
 // ---- 配色（テーマ） ----
 
 const THEME_KEY = "theme";
+const settingTheme = $<HTMLSelectElement>("setting-theme");
+for (const id of Object.keys(THEMES)) settingTheme.add(new Option(id[0].toUpperCase() + id.slice(1), id));
+settingTheme.addEventListener("change", () => {
+  if (isThemeId(settingTheme.value)) applyTheme(settingTheme.value);
+});
 
 /** 画面全体、楽譜、楽器の動きの表示の色を切り替える。メニューの「表示 → テーマ」から選ぶ。 */
 function applyTheme(id: ThemeId): void {
@@ -346,6 +438,12 @@ function applyTheme(id: ThemeId): void {
   osmd.cursorsOptions[0] = cursorOptions;
   if (osmd.cursor) osmd.cursor.CursorOptions = cursorOptions;
   instrumentPanel.setColors(theme.visual);
+  score3d.setColors({
+    music: theme.score.music,
+    staffLine: theme.score.staffLine,
+    background: theme.vars["--score-bg"],
+    accent: theme.score.cursor,
+  });
   if (performance) {
     // 五線は楽譜の配置を計算するときに色が決まるので、計算からやり直す。
     osmd.updateGraphic();
@@ -353,6 +451,7 @@ function applyTheme(id: ThemeId): void {
     // 計算をやり直すとカーソルが隠れて先頭に戻る。表示し直せば、次の画面更新で再生位置へ進む。
     osmd.cursor.show();
   }
+  settingTheme.value = id;
   localStorage.setItem(THEME_KEY, id);
   // メニューの選択の印を合わせる。
   window.api.setTheme(id);
@@ -364,6 +463,16 @@ function applyTheme(id: ThemeId): void {
 }
 window.api.onTheme((id) => {
   if (isThemeId(id)) applyTheme(id);
+});
+
+// ---- 設定のウインドウ ----
+
+const settingsDialog = $<HTMLDialogElement>("settings");
+$<HTMLButtonElement>("settings-open").addEventListener("click", () => settingsDialog.showModal());
+$<HTMLButtonElement>("settings-close").addEventListener("click", () => settingsDialog.close());
+// ウインドウの外（暗くなっているところ）を押したら閉じる。
+settingsDialog.addEventListener("click", (event) => {
+  if (event.target === settingsDialog) settingsDialog.close();
 });
 
 // ---- 楽譜 ----
@@ -379,6 +488,8 @@ async function loadScore(file: ScoreFile): Promise<void> {
   osmd.render();
   performance = buildPerformance(osmd);
   osmd.cursor.show();
+  scoreSource = { content, name: file.name };
+  void updateView3d();
   player.setPerformance(performance);
   renderParts(performance, file.name, file.partSounds ?? []);
   setupVisualParts(performance);
@@ -478,7 +589,7 @@ function moveTo(time: number): void {
  */
 window.addEventListener("keydown", (event) => {
   if (event.key !== "ArrowRight" && event.key !== "ArrowLeft") return;
-  if (event.ctrlKey || event.altKey || event.metaKey || event.shiftKey || !performance) return;
+  if (event.ctrlKey || event.altKey || event.metaKey || event.shiftKey || !performance || settingsDialog.open) return;
   const focused = document.activeElement;
   if (focused instanceof HTMLSelectElement || focused === tempoInput || focused?.closest(".acoustics")) return;
   event.preventDefault();

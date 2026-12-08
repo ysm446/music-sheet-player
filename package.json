@@ -11,10 +11,12 @@
     "start": "electron ."
   },
   "dependencies": {
-    "opensheetmusicdisplay": "^3.0.0"
+    "opensheetmusicdisplay": "^3.0.0",
+    "three": "^0.187.0"
   },
   "devDependencies": {
     "@types/node": "^26.6.11",
+    "@types/three": "^0.187.0",
     "electron": "^45.6.0",
     "typescript": "^7.0.2",
     "vite": "^8.4.1"

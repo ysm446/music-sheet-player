@@ -1,0 +1,589 @@
+/**
+ * 楽譜の 3D 表示（実験的）。
+ *
+ * 表示用とは別の OSMD で、楽譜を 1 段の横長（改行なし）に描き、その SVG の図形を three.js で空間に置く。
+ * 図形そのものは平ら（厚みなし）で、紙にあたる面は描かない（楽譜が空中に浮いて見える）。
+ * カメラは再生位置に合わせて五線に沿って進み、再生位置が通り過ぎた音符は、浮き上がって回りながら粒になって消える。
+ * 消え方は「再生位置より左にどれだけ離れたか」だけで決まる（頂点シェーダーで計算する）ので、
+ * 再生位置を戻したり、反復で前に戻ったりすると、その先の音符はまた現れる。
+ *
+ * 文字（曲名、速度や強弱の文字、小節番号など）は SVG の text 要素で、描いていない。
+ */
+import { OpenSheetMusicDisplay } from "opensheetmusicdisplay";
+import * as THREE from "three";
+import { OrbitControls } from "three/addons/controls/OrbitControls.js";
+import { SVGLoader } from "three/addons/loaders/SVGLoader.js";
+import type { Step } from "./score";
+
+export interface Score3DColors {
+  /** 音符・記号。 */
+  music: string;
+  /** 五線。 */
+  staffLine: string;
+  /** 背景。遠くの楽譜はこの色に溶け込む。 */
+  background: string;
+  /** 再生位置と、鳴っている音符の色。 */
+  accent: string;
+}
+
+/** 図形の種類（頂点ごとに持つ）。動かないもの 2 種と、再生位置が通ると消えるもの 2 種。 */
+const KIND_STAFF = 0; // 五線
+const KIND_FIXED = 1; // 小節線、音部記号、調号、拍子記号、括弧
+const KIND_WIPE = 2; // 連桁、スラー、タイなどの横に長いもの。再生位置が通ったところから細くなって消える
+const KIND_FLOAT = 3; // 音符、休符、臨時記号など。浮き上がって回りながら消える
+
+/** 奥行きの位置（SVG の単位。五線の線の間隔が 10）。重なる図形がちらつかないよう、種類ごとに少しずつ手前にする。 */
+const HEIGHT: Record<number, number> = {
+  [KIND_STAFF]: 1,
+  [KIND_FIXED]: 2,
+  [KIND_WIPE]: 3,
+  [KIND_FLOAT]: 4,
+};
+/** 曲線 1 本を折れ線にするときの分割数。スラーやタイは長い曲線 2 本だけでできているので、細かく分ける。 */
+const CURVE_DIVISIONS = 6;
+const SLUR_DIVISIONS = 32;
+/** 横に長い図形（KIND_WIPE）のうち、これより幅が狭いものは音符と同じ消え方にする。 */
+const WIPE_MIN_WIDTH = 24;
+/** 図形をまとめる単位の幅。画面の外のまとまりは描かれない。 */
+const CHUNK_WIDTH = 3000;
+const VERTICAL_FOV = 38;
+
+/** まとめて動かす図形（1 つの音符、1 本の連桁など）。 */
+interface Unit {
+  kind: number;
+  positions: number[];
+  indices: number[];
+  /** 符頭の左右の端。音符の位置（再生位置が通る場所）を決める。 */
+  headMin: number;
+  headMax: number;
+}
+
+function ancestorClass(node: Element | null, names: Set<string>): Element | null {
+  for (let el = node; el; el = el.parentElement) {
+    const cls = el.getAttribute("class");
+    if (cls && cls.split(/\s+/).some((name) => names.has(name))) return el;
+  }
+  return null;
+}
+
+const NOTE_CLASS = new Set(["vf-stavenote"]);
+const HEAD_CLASS = new Set(["vf-notehead"]);
+const SLUR_CLASS = new Set(["vf-curve", "vf-stavetie"]);
+const STAFF_CLASS = new Set(["vf-stave"]);
+const FIXED_CLASS = new Set(["vf-stavebarline", "vf-clef", "vf-keysignature", "vf-timesignature", "vf-brace", "vf-bracket", "vf-connector"]);
+
+/** 輪郭（と穴）を、高さ z の平らな面にして unit に足す。SVG は y が下向きなので反転する。 */
+function addShape(unit: Unit, contour: THREE.Vector2[], holes: THREE.Vector2[][], z: number): void {
+  const open = (ring: THREE.Vector2[]): THREE.Vector2[] =>
+    ring.length > 1 && ring[0].equals(ring[ring.length - 1]) ? ring.slice(0, -1) : ring;
+  const outline = open(contour);
+  if (outline.length < 3) return;
+  const inner = holes.map(open).filter((ring) => ring.length >= 3);
+  const faces = THREE.ShapeUtils.triangulateShape(outline, inner);
+  const base = unit.positions.length / 3;
+  for (const p of [outline, ...inner].flat()) unit.positions.push(p.x, -p.y, z);
+  for (const [a, b, c] of faces) unit.indices.push(base + a, base + b, base + c);
+}
+
+/** 線（五線、符幹など）を、太さ width の細長い四角にする。 */
+function addLine(unit: Unit, points: THREE.Vector2[], width: number, z: number): void {
+  const half = Math.max(width, 0.8) / 2;
+  for (let i = 0; i + 1 < points.length; i++) {
+    const a = points[i];
+    const b = points[i + 1];
+    const length = a.distanceTo(b);
+    if (length < 1e-6) continue;
+    const nx = (-(b.y - a.y) / length) * half;
+    const ny = ((b.x - a.x) / length) * half;
+    addShape(
+      unit,
+      [new THREE.Vector2(a.x + nx, a.y + ny), new THREE.Vector2(b.x + nx, b.y + ny), new THREE.Vector2(b.x - nx, b.y - ny), new THREE.Vector2(a.x - nx, a.y - ny)],
+      [],
+      z,
+    );
+  }
+}
+
+interface Built {
+  chunks: THREE.BufferGeometry[];
+  /** 音符の SVG の id → 音符の位置（x）。 */
+  noteX: Map<string, number>;
+  bounds: THREE.Box3;
+}
+
+/** OSMD が描いた SVG を、頂点データにする。 */
+function buildGeometry(svgText: string): Built {
+  const { paths } = new SVGLoader().parse(svgText);
+  const units = new Map<string, Unit>();
+  const unitFor = (key: string, kind: number): Unit => {
+    let unit = units.get(key);
+    if (!unit) units.set(key, (unit = { kind, positions: [], indices: [], headMin: Infinity, headMax: -Infinity }));
+    return unit;
+  };
+
+  let serial = 0;
+  for (const path of paths) {
+    const node = (path.userData as { node?: Element } | undefined)?.node ?? null;
+    const style = (path.userData as { style?: { fill?: string; stroke?: string; strokeWidth?: number } } | undefined)?.style ?? {};
+    // 音符のグループの中の図形と、その音符の符幹（連桁の付く音符の符幹は、連桁のグループの中に描かれる）を 1 つにまとめる。
+    const note = ancestorClass(node, NOTE_CLASS);
+    const nodeId = node?.getAttribute("id") ?? "";
+    let unit: Unit;
+    if (note?.getAttribute("id")) unit = unitFor(note.getAttribute("id")!, KIND_FLOAT);
+    else if (nodeId.endsWith("-stem")) unit = unitFor(nodeId.slice(0, -"-stem".length), KIND_FLOAT);
+    else if (ancestorClass(node, STAFF_CLASS)) unit = unitFor(`#${serial++}`, KIND_STAFF);
+    else if (ancestorClass(node, FIXED_CLASS)) unit = unitFor(`#${serial++}`, KIND_FIXED);
+    else unit = unitFor(`#${serial++}`, KIND_WIPE);
+
+    const z = HEIGHT[unit.kind];
+    const divisions = ancestorClass(node, SLUR_CLASS) ? SLUR_DIVISIONS : CURVE_DIVISIONS;
+    const start = unit.positions.length;
+    // OSMD は、隠す図形を透明な色（#12345600）で描く。
+    const isShown = (color: string | undefined): boolean => !!color && color !== "none" && color !== "transparent" && !/^#[0-9a-f]{6}00$/i.test(color);
+    if (style.fill && style.fill !== "none" && !isShown(style.fill)) continue;
+    if (isShown(style.fill)) {
+      for (const shape of path.toShapes()) {
+        const { shape: contour, holes } = shape.extractPoints(divisions);
+        addShape(unit, contour, holes, z);
+      }
+    } else if (isShown(style.stroke)) {
+      for (const subPath of path.subPaths) addLine(unit, subPath.getPoints(divisions), style.strokeWidth ?? 1, z);
+    }
+    if (ancestorClass(node, HEAD_CLASS)) {
+      for (let i = start; i < unit.positions.length; i += 3) {
+        unit.headMin = Math.min(unit.headMin, unit.positions[i]);
+        unit.headMax = Math.max(unit.headMax, unit.positions[i]);
+      }
+    }
+  }
+
+  // 最初の音符より左にあるもの（速度記号の音符など）は、最初から通り過ぎていることになるので、消さずに残す。
+  let firstNoteX = Infinity;
+  for (const [key, unit] of units) {
+    if (!key.startsWith("#") && unit.headMin <= unit.headMax) firstNoteX = Math.min(firstNoteX, unit.headMin);
+  }
+
+  // まとまりごとに、頂点と、回転や縮小の中心（pivot）をためる。
+  const chunks = new Map<number, { positions: number[]; pivots: number[]; indices: number[] }>();
+  const noteX = new Map<string, number>();
+  const bounds = new THREE.Box3();
+  const point = new THREE.Vector3();
+  for (const [key, unit] of units) {
+    const count = unit.positions.length / 3;
+    if (count === 0) continue;
+    let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+    for (let i = 0; i < unit.positions.length; i += 3) {
+      minX = Math.min(minX, unit.positions[i]);
+      maxX = Math.max(maxX, unit.positions[i]);
+      minY = Math.min(minY, unit.positions[i + 1]);
+      maxY = Math.max(maxY, unit.positions[i + 1]);
+    }
+    bounds.expandByPoint(point.set(minX, minY, 0)).expandByPoint(point.set(maxX, maxY, 0));
+    let kind = unit.kind;
+    if (kind === KIND_WIPE && maxX < firstNoteX) kind = KIND_FIXED;
+    if (kind === KIND_WIPE && maxX - minX < WIPE_MIN_WIDTH) kind = KIND_FLOAT;
+    const centerX = unit.headMin <= unit.headMax ? (unit.headMin + unit.headMax) / 2 : (minX + maxX) / 2;
+    const centerY = (minY + maxY) / 2;
+    const centerZ = HEIGHT[unit.kind];
+    if (unit.kind === KIND_FLOAT && !key.startsWith("#")) noteX.set(key, centerX);
+
+    const index = Math.floor(centerX / CHUNK_WIDTH);
+    let chunk = chunks.get(index);
+    if (!chunk) chunks.set(index, (chunk = { positions: [], pivots: [], indices: [] }));
+    const base = chunk.positions.length / 3;
+    for (let i = 0; i < unit.positions.length; i += 3) {
+      chunk.positions.push(unit.positions[i], unit.positions[i + 1], unit.positions[i + 2]);
+      // 横に長いものは、頂点ごとに、その頂点の真横（図形の高さの中央）へ向かって縮む。
+      chunk.pivots.push(kind === KIND_WIPE ? unit.positions[i] : centerX, centerY, centerZ, kind);
+    }
+    for (const i of unit.indices) chunk.indices.push(base + i);
+  }
+
+  const geometries: THREE.BufferGeometry[] = [];
+  for (const chunk of chunks.values()) {
+    const geometry = new THREE.BufferGeometry();
+    geometry.setAttribute("position", new THREE.Float32BufferAttribute(chunk.positions, 3));
+    geometry.setAttribute("aPivot", new THREE.Float32BufferAttribute(chunk.pivots, 4));
+    geometry.setIndex(new THREE.Uint32BufferAttribute(chunk.indices, 1));
+    geometry.computeBoundingSphere();
+    // 消えていく音符は元の位置から浮き上がるので、描く／描かないの判定の範囲を広げておく。
+    if (geometry.boundingSphere) geometry.boundingSphere.radius += 200;
+    geometries.push(geometry);
+  }
+  return { chunks: geometries, noteX, bounds };
+}
+
+const VERTEX_SHADER = /* glsl */ `
+  attribute vec4 aPivot;
+  uniform float uPlay;
+  varying float vDepth;
+  varying float vKind;
+  varying float vFade;
+  varying float vGlow;
+
+  float hash(vec2 p) {
+    return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453);
+  }
+
+  vec3 rotate(vec3 v, vec3 axis, float angle) {
+    return mix(dot(axis, v) * axis, v, cos(angle)) + cross(axis, v) * sin(angle);
+  }
+
+  void main() {
+    float kind = aPivot.w;
+    vec3 pos = position;
+    float fade = 0.0;
+    float glow = 0.0;
+    if (kind > 1.5) {
+      // 再生位置がどれだけ先へ進んだか。通った瞬間に光り、少し進んでから消え始める。
+      float d = uPlay - aPivot.x;
+      float p = clamp((d - 14.0) / 90.0, 0.0, 1.0);
+      fade = p * p * (3.0 - 2.0 * p);
+      glow = d < 0.0 ? exp(-d * d / 36.0) : exp(-d / 30.0);
+      vec3 rel = pos - aPivot.xyz;
+      if (kind > 2.5) {
+        float r1 = hash(aPivot.xy);
+        float r2 = hash(aPivot.yx + 3.7);
+        vec3 axis = normalize(vec3(r1 - 0.5, r2 - 0.5, 0.5));
+        rel = rotate(rel, axis, fade * (2.0 + 3.0 * r1));
+        rel *= (1.0 + 0.3 * glow) * (1.0 - fade * fade);
+        pos = aPivot.xyz + rel + vec3(-12.0 * fade * r2, 55.0 * fade * fade * (0.5 + r1), 45.0 * fade * (0.4 + r2));
+      } else {
+        rel *= 1.0 - fade;
+        pos = aPivot.xyz + rel + vec3(0.0, 0.0, 12.0 * fade);
+      }
+    }
+    vec4 view = modelViewMatrix * vec4(pos, 1.0);
+    vDepth = -view.z;
+    vKind = kind;
+    vFade = fade;
+    vGlow = glow;
+    gl_Position = projectionMatrix * view;
+  }
+`;
+
+const FRAGMENT_SHADER = /* glsl */ `
+  uniform vec3 uMusic;
+  uniform vec3 uStaff;
+  uniform vec3 uBackground;
+  uniform vec3 uAccent;
+  uniform float uFogNear;
+  uniform float uFogFar;
+  varying float vDepth;
+  varying float vKind;
+  varying float vFade;
+  varying float vGlow;
+
+  float hash(vec2 p) {
+    return fract(sin(dot(p, vec2(12.9898, 78.233))) * 43758.5453);
+  }
+
+  void main() {
+    // 粒になって消える: 画素ごとの乱数が、消え具合より小さい画素から描かなくなる。
+    if (vFade > 0.0 && hash(floor(gl_FragCoord.xy)) < vFade * 1.15 - 0.1) discard;
+    vec3 color = vKind < 0.5 ? uStaff : uMusic;
+    color = mix(color, uAccent, clamp(vGlow, 0.0, 1.0) * 0.9);
+    color = mix(color, uBackground, smoothstep(uFogNear, uFogFar, vDepth));
+    gl_FragColor = vec4(color, 1.0);
+    #include <colorspace_fragment>
+  }
+`;
+
+export class Score3D {
+  private readonly renderer: THREE.WebGLRenderer;
+  private readonly scene = new THREE.Scene();
+  private readonly camera = new THREE.PerspectiveCamera(VERTICAL_FOV, 1, 10, 100000);
+  private readonly controls: OrbitControls;
+  private readonly material: THREE.ShaderMaterial;
+  private readonly gate: THREE.Mesh<THREE.PlaneGeometry, THREE.MeshBasicMaterial>;
+  private readonly meshes: THREE.Mesh[] = [];
+  /** 1 段の横長の楽譜を描くための、画面には見せない OSMD。 */
+  private readonly layoutHost: HTMLDivElement;
+  private layout: OpenSheetMusicDisplay | undefined;
+
+  private active = false;
+  private frameId = 0;
+  private lastFrame = 0;
+  /** 1 秒に描く回数の上限。0 は上限なし（画面の更新に合わせる）。 */
+  private fpsLimit = 60;
+  /** 再生時刻 → 楽譜の x。stepTimes[i] の時刻に stepX[i] にいて、次の位置か小節の終わり（stepNextX[i]）へ進む。 */
+  private stepTimes: number[] = [];
+  private stepX: number[] = [];
+  private stepNextX: number[] = [];
+  private totalTime = 0;
+  /** 楽譜の上下の中央と高さ、左右の端。 */
+  private centerY = 0;
+  private height = 100;
+  /** カメラの既定の距離。 */
+  private distance = 400;
+  /** 前の画面更新での再生位置（x）と、表示上のずれ。再生位置が飛んだとき、ずれを残して少しずつ追いつかせる。 */
+  private lastTargetX = 0;
+  private lag = 0;
+
+  /**
+   * @param container 描画先。大きさはこの要素に合わせる。
+   * @param getTime 再生位置（秒）。
+   */
+  constructor(private readonly container: HTMLElement, private readonly getTime: () => number) {
+    this.renderer = new THREE.WebGLRenderer({ antialias: true });
+    this.renderer.setPixelRatio(window.devicePixelRatio);
+    container.prepend(this.renderer.domElement);
+
+    this.material = new THREE.ShaderMaterial({
+      vertexShader: VERTEX_SHADER,
+      fragmentShader: FRAGMENT_SHADER,
+      side: THREE.DoubleSide,
+      uniforms: {
+        uPlay: { value: 0 },
+        uMusic: { value: new THREE.Color() },
+        uStaff: { value: new THREE.Color() },
+        uBackground: { value: new THREE.Color() },
+        uAccent: { value: new THREE.Color() },
+        uFogNear: { value: 1 },
+        uFogFar: { value: 2 },
+      },
+    });
+    // 再生位置に立つ、楽譜と直角の薄い板。音符はここを通ると消え始める。
+    this.gate = new THREE.Mesh(
+      new THREE.PlaneGeometry(1, 1),
+      new THREE.MeshBasicMaterial({ transparent: true, opacity: 0.22, side: THREE.DoubleSide, depthWrite: false, fog: false }),
+    );
+    this.gate.rotation.y = Math.PI / 2;
+    this.gate.visible = false;
+    this.gate.renderOrder = 1;
+    this.scene.add(this.gate);
+
+    this.controls = new OrbitControls(this.camera, this.renderer.domElement);
+    // 注視点は再生位置に付いていくので、ドラッグでの平行移動はさせない。
+    this.controls.enablePan = false;
+    this.controls.enableDamping = true;
+    this.renderer.domElement.addEventListener("dblclick", () => this.resetView());
+
+    this.layoutHost = document.createElement("div");
+    this.layoutHost.style.cssText = "position:absolute;left:-100000px;top:0;width:1200px;visibility:hidden;pointer-events:none";
+    document.body.append(this.layoutHost);
+
+    new ResizeObserver(() => this.resize()).observe(container);
+  }
+
+  /** 楽譜を読み込んで、3D 表示の図形を作る。steps は表示用の楽譜から作った演奏位置の列（src/score.ts）。 */
+  async load(content: string | Blob, name: string, steps: Step[], totalTime: number): Promise<void> {
+    this.clear();
+    const layout = (this.layout ??= new OpenSheetMusicDisplay(this.layoutHost, {
+      backend: "svg",
+      autoResize: false,
+      drawTitle: false,
+      drawSubtitle: false,
+      drawComposer: false,
+      drawLyricist: false,
+      drawCredits: false,
+      drawPartNames: false,
+      drawMeasureNumbers: false,
+      renderSingleHorizontalStaffline: true,
+    }));
+    // OSMD は、段の幅が既定の上限（canvas の制限の 32767 px）を超えると改行する。SVG には制限がないので、上限を外す。
+    layout.EngravingRules.SheetMaximumWidth = 1e9;
+    await layout.load(content, name);
+    layout.render();
+    const svg = this.layoutHost.querySelector("svg");
+    if (!svg) throw new Error("楽譜の SVG がありません");
+    const built = buildGeometry(new XMLSerializer().serializeToString(svg));
+
+    // 楽譜上の時刻 → x。その時刻の音符・休符のうち、いちばん左のもの。
+    const xAt = new Map<number, number>();
+    const measureEnds: number[] = [];
+    const key = (time: number): number => Math.round(time * 1e6);
+    for (const row of layout.GraphicSheet.MeasureList) {
+      for (const measure of row) {
+        if (!measure) continue;
+        const box = measure.PositionAndShape;
+        // OSMD の長さの単位は五線の線の間隔。SVG ではその 10 倍。
+        measureEnds.push((box.AbsolutePosition.x + box.Size.width) * 10);
+        for (const entry of measure.staffEntries) {
+          const time = key(entry.getAbsoluteTimestamp().RealValue);
+          for (const voiceEntry of entry.graphicalVoiceEntries) {
+            for (const note of voiceEntry.notes) {
+              const id = (note as { getSVGId?: () => string }).getSVGId?.();
+              const x = id === undefined ? undefined : built.noteX.get(id) ?? built.noteX.get(`vf-${id}`);
+              if (x !== undefined) xAt.set(time, Math.min(xAt.get(time) ?? Infinity, x));
+            }
+          }
+        }
+      }
+    }
+    measureEnds.sort((a, b) => a - b);
+    // 画面には見せない楽譜は、もう要らない。
+    layout.clear();
+    this.layoutHost.replaceChildren();
+    this.layout = undefined;
+
+    const min = built.bounds.min;
+    const max = built.bounds.max;
+    this.stepTimes = steps.map((step) => step.time);
+    this.stepX = steps.map((step) => xAt.get(key(step.sourceTime)) ?? NaN);
+    // 位置が分からなかったところは、前の位置で埋める。
+    for (let i = 0; i < this.stepX.length; i++) {
+      if (Number.isNaN(this.stepX[i])) this.stepX[i] = i > 0 ? this.stepX[i - 1] : min.x;
+    }
+    // 次の位置が左にある（反復で戻る、曲の終わり）ときは、いまの小節の終わりへ進む。
+    this.stepNextX = this.stepX.map((x, i) => {
+      const next = this.stepX[i + 1];
+      if (next !== undefined && next > x) return next;
+      return measureEnds.find((end) => end > x + 1) ?? x + 40;
+    });
+    this.totalTime = totalTime;
+
+    for (const geometry of built.chunks) {
+      const mesh = new THREE.Mesh(geometry, this.material);
+      this.meshes.push(mesh);
+      this.scene.add(mesh);
+    }
+    this.centerY = (min.y + max.y) / 2;
+    this.height = Math.max(60, max.y - min.y);
+    const margin = 60;
+    this.gate.scale.set(70, this.height + margin * 1.4, 1);
+    this.gate.visible = true;
+
+    // 楽譜の高さが画面に収まる距離。1 段だけの楽譜では近づきすぎるので、下限を置く。
+    // 斜めから見ると手前側が大きく見えるので、そのぶん離す。
+    const fit = ((this.height / 2 + margin) / Math.tan(THREE.MathUtils.degToRad(VERTICAL_FOV / 2))) * 1.2;
+    this.distance = Math.max(fit, 430);
+    this.controls.minDistance = 60;
+    this.controls.maxDistance = this.distance * 5;
+    const fogNear = this.distance * 1.6;
+    const fogFar = this.distance * 7;
+    this.material.uniforms.uFogNear.value = fogNear;
+    this.material.uniforms.uFogFar.value = fogFar;
+    this.camera.far = fogFar * 1.5;
+    this.camera.updateProjectionMatrix();
+    this.lastTargetX = this.playX(this.getTime());
+    this.lag = 0;
+    this.resetView();
+    this.render();
+  }
+
+  /** 読み込んだ楽譜を捨てる。 */
+  clear(): void {
+    for (const mesh of this.meshes) {
+      this.scene.remove(mesh);
+      mesh.geometry.dispose();
+    }
+    this.meshes.length = 0;
+    this.stepTimes = [];
+    this.gate.visible = false;
+    this.render();
+  }
+
+  get hasScore(): boolean {
+    return this.meshes.length > 0;
+  }
+
+  setColors(colors: Score3DColors): void {
+    const uniforms = this.material.uniforms;
+    (uniforms.uMusic.value as THREE.Color).set(colors.music);
+    (uniforms.uStaff.value as THREE.Color).set(colors.staffLine);
+    (uniforms.uBackground.value as THREE.Color).set(colors.background);
+    (uniforms.uAccent.value as THREE.Color).set(colors.accent);
+    this.gate.material.color.set(colors.accent);
+    this.scene.background = new THREE.Color(colors.background);
+    this.render();
+  }
+
+  /** 表示している間だけ、画面の更新を続ける。 */
+  setActive(active: boolean): void {
+    if (this.active === active) return;
+    this.active = active;
+    cancelAnimationFrame(this.frameId);
+    if (active) {
+      this.resize();
+      this.lastFrame = window.performance.now();
+      // 上限に合わせて描く時刻の目安。画面の更新の回数が上限で割り切れなくても、平均が上限になるように進める。
+      let due = this.lastFrame;
+      const loop = (now: number) => {
+        this.frameId = requestAnimationFrame(loop);
+        if (this.fpsLimit > 0) {
+          const interval = 1000 / this.fpsLimit;
+          // 画面の更新の間隔は少し揺れるので、1 ms の余裕を見る。
+          if (now < due - 1) return;
+          due = Math.max(due + interval, now - interval);
+        }
+        this.update((now - this.lastFrame) / 1000);
+        this.lastFrame = now;
+      };
+      this.frameId = requestAnimationFrame(loop);
+    }
+  }
+
+  /** 1 秒に描く回数の上限を決める。0 は上限なし（画面の更新に合わせる）。 */
+  setFpsLimit(limit: number): void {
+    this.fpsLimit = Math.max(0, limit);
+  }
+
+  /** 視点を既定の位置（再生位置の少し左手前から、先のほうを斜めに見る）に戻す。 */
+  resetView(): void {
+    const yaw = THREE.MathUtils.degToRad(24);
+    const pitch = THREE.MathUtils.degToRad(7);
+    const x = this.lastTargetX + this.lag;
+    this.controls.target.set(x + this.distance * 0.3, this.centerY, 0);
+    this.camera.position.set(
+      this.controls.target.x - Math.sin(yaw) * Math.cos(pitch) * this.distance,
+      this.centerY + Math.sin(pitch) * this.distance,
+      Math.cos(yaw) * Math.cos(pitch) * this.distance,
+    );
+    this.controls.update();
+  }
+
+  /** 再生時刻（秒）での、楽譜の上の x。演奏位置の間は、時間で等分して進む。 */
+  private playX(seconds: number): number {
+    const times = this.stepTimes;
+    if (times.length === 0) return 0;
+    let lo = 0;
+    let hi = times.length - 1;
+    let i = 0;
+    while (lo <= hi) {
+      const mid = (lo + hi) >> 1;
+      if (times[mid] <= seconds) {
+        i = mid;
+        lo = mid + 1;
+      } else hi = mid - 1;
+    }
+    const end = times[i + 1] ?? Math.max(this.totalTime, times[i] + 1e-3);
+    const ratio = Math.min(1, Math.max(0, (seconds - times[i]) / Math.max(1e-6, end - times[i])));
+    return this.stepX[i] + (this.stepNextX[i] - this.stepX[i]) * ratio;
+  }
+
+  private update(dt: number): void {
+    if (this.stepTimes.length > 0) {
+      const targetX = this.playX(this.getTime());
+      // 再生位置が飛んだ（クリックや左右のキーでの移動、反復）ときは、飛んだぶんを少しずつ詰める。
+      const jump = targetX - this.lastTargetX;
+      if (Math.abs(jump) > 30) this.lag -= jump;
+      this.lastTargetX = targetX;
+      this.lag *= Math.exp(-Math.min(dt, 0.1) / 0.12);
+      if (Math.abs(this.lag) < 0.01) this.lag = 0;
+      const x = targetX + this.lag;
+      this.material.uniforms.uPlay.value = x;
+      this.gate.position.set(x, this.centerY, 20);
+      // カメラと注視点を、再生位置と一緒に動かす（ドラッグで変えた向きと距離は保つ）。
+      const shift = x + this.distance * 0.3 - this.controls.target.x;
+      this.controls.target.x += shift;
+      this.camera.position.x += shift;
+    }
+    this.controls.update();
+    this.render();
+  }
+
+  private resize(): void {
+    const width = this.container.clientWidth;
+    const height = this.container.clientHeight;
+    if (width === 0 || height === 0) return;
+    this.renderer.setSize(width, height, false);
+    this.camera.aspect = width / height;
+    this.camera.updateProjectionMatrix();
+    this.render();
+  }
+
+  private render(): void {
+    this.renderer.render(this.scene, this.camera);
+  }
+}
