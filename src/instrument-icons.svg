@@ -1,0 +1,36 @@
+<svg width="0" height="0" style="position:absolute" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
+  <symbol id="instrument-piano" viewBox="0 0 24 24">
+    <rect x="2" y="5" width="20" height="14" rx="1.5"/>
+    <path d="M6 13v6m4-6v6m4-6v6m4-6v6"/>
+    <path d="M6 6v7m4-7v7m8-7v7" stroke-width="2.6"/>
+  </symbol>
+  <symbol id="instrument-harpsichord" viewBox="0 0 24 24">
+    <path d="M3 20V4h3c3 0 4 3 6 5l9 7v4zM3 15h16M7 16v4m4-4v4m4-4v4"/>
+  </symbol>
+  <symbol id="instrument-violin" viewBox="0 0 24 24">
+    <g transform="rotate(37 12 12)">
+      <path d="M12 2v12m-1.5-11h3M10 8C7 7 6 10 8 12q2 2-1 4c-3 4 0 6 5 6s8-3 5-6q-3-2-1-4c2-2 1-5-2-4M10 16h4"/>
+    </g>
+  </symbol>
+  <symbol id="instrument-viola" viewBox="0 0 24 24">
+    <g transform="rotate(22 12 12)">
+      <path d="M12 2v12m-2-11h4M10 8C6 7 5 10 7 12q3 2 0 4c-4 4-1 6 5 6s9-2 5-6q-3-2 0-4c2-2 1-5-3-4M9.5 16h5"/>
+    </g>
+  </symbol>
+  <symbol id="instrument-cello" viewBox="0 0 24 24">
+    <path d="M12 1.5V14m-2-11h4M10 7C6 6 5 9 7 11q3 2 0 4c-3 4 0 6 5 6s8-2 5-6q-3-2 0-4c2-2 1-5-3-4M9.5 16h5M12 21v2"/>
+  </symbol>
+  <symbol id="instrument-contrabass" viewBox="0 0 24 24">
+    <path d="M12 1v13m-2-11h4M10 7 7 10q-2 2 0 4c-5 5-2 7 5 7s10-2 5-7q2-2 0-4l-3-3M9 16h6m-3 5v2"/>
+  </symbol>
+  <symbol id="instrument-flute" viewBox="0 0 24 24">
+    <g transform="rotate(-38 12 12)">
+      <rect x=".5" y="10" width="23" height="4" rx="1"/>
+      <path d="M4 10v2m6-2v2m3-2v2m3-2v2m3-2v2"/>
+    </g>
+  </symbol>
+  <symbol id="instrument-drum" viewBox="0 0 24 24">
+    <ellipse cx="12" cy="10" rx="9" ry="3"/>
+    <path d="M3 10v7c0 4 18 4 18 0v-7M5 12l3 7 4-6 4 6 3-7M5 2l7 6m8-6-5 5"/>
+  </symbol>
+</svg>
