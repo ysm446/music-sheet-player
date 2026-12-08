@@ -233,6 +233,7 @@ function updateButtons(): void {
 const ENGINE_LABELS: Record<Engine, string> = {
   piano: "ピアノ（物理モデル）",
   violin: "バイオリン（物理モデル）",
+  violin2: "バイオリン（改良版）",
   viola: "ビオラ（物理モデル）",
   cello: "チェロ（物理モデル）",
   contrabass: "コントラバス（物理モデル）",
@@ -255,7 +256,7 @@ function panKey(scoreName: string, partIndex: number): string {
  * （以前は音源の中で付けていたずれと同じ向き・同じくらいの大きさ。スライダーの刻みに丸める）。ほかの楽器は中央。
  */
 function defaultPan(engine: Engine, partIndex: number): number {
-  return engine === "violin" ? Math.round((-28 * Math.sin(partIndex * 2.4)) / 5) * 5 : 0;
+  return engine === "violin" || engine === "violin2" ? Math.round((-28 * Math.sin(partIndex * 2.4)) / 5) * 5 : 0;
 }
 
 function panLabel(value: number): string {

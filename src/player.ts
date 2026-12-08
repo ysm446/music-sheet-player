@@ -10,6 +10,7 @@ import { Acoustics, type Effect } from "./acoustics";
 const MODELS = {
   piano: { url: pianoProcessorUrl, processor: "piano-processor" },
   violin: { url: bowedProcessorUrl, processor: "violin-processor" },
+  violin2: { url: bowedProcessorUrl, processor: "violin2-processor" },
   viola: { url: bowedProcessorUrl, processor: "viola-processor" },
   cello: { url: bowedProcessorUrl, processor: "cello-processor" },
   contrabass: { url: bowedProcessorUrl, processor: "contrabass-processor" },

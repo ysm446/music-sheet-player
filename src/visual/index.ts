@@ -18,6 +18,7 @@ const STROBE_NOTE = "ゆっくり動いて見えるように、振動を間引�
 /** 音源ごとの描き方と、パネルに出す説明。 */
 const VIEWS: Record<Engine, { create: () => View; note: string }> = {
   violin: { create: () => new BowedView([["E", 76], ["A", 69], ["D", 62], ["G", 55]], "violin"), note: BOWED_NOTE },
+  violin2: { create: () => new BowedView([["E", 76], ["A", 69], ["D", 62], ["G", 55]], "violin2"), note: BOWED_NOTE },
   viola: { create: () => new BowedView([["A", 69], ["D", 62], ["G", 55], ["C", 48]], "viola"), note: BOWED_NOTE },
   cello: { create: () => new BowedView([["A", 57], ["D", 50], ["G", 43], ["C", 36]], "cello"), note: BOWED_NOTE },
   // 物理モデルが C1 まで鳴らすので、5 弦の楽器として描く。
