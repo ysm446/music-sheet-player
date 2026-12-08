@@ -112,6 +112,33 @@ export class Player {
   /** パートごとの左右の位置（-1 = 左、0 = 中央、1 = 右）と、そのためのノード。 */
   private pans = new Map<number, number>();
   private panners = new Map<number, StereoPannerNode>();
+  /** 楽器の個体シード（0 = 個体差なし、1〜9999 = パート番号と組み合わせて個体差を付ける）。 */
+  private instrumentSeed = 1;
+  /** ビブラートの深さの倍率（1 = 既定、0〜2）。 */
+  private vibratoScale = 1;
+
+  /** ビブラートの深さの倍率（0〜2）。再生中でも即座に反映される。 */
+  setVibratoScale(scale: number): void {
+    this.vibratoScale = Math.min(2, Math.max(0, scale));
+    this.postAll({ type: "vibrato", scale: this.vibratoScale });
+  }
+
+  /** パートごとの決定的な個体シードを返す。 */
+  partSeed(partIndex: number): number {
+    if (this.instrumentSeed === 0) return 0;
+    return ((Math.imul(this.instrumentSeed, 2654435761) ^ Math.imul(partIndex + 1, 2246822519)) >>> 0) || 1;
+  }
+
+  /** 楽器の個体シードを変更する。既存の音源ノードを作り直すので、次の発音から反映される。 */
+  setInstrumentSeed(seed: number): void {
+    const normalized = Math.min(9999, Math.max(0, Math.round(seed) || 0));
+    if (normalized === this.instrumentSeed) return;
+    this.instrumentSeed = normalized;
+    for (const key of [...this.nodes.keys()]) this.disposeNode(key);
+    if (this.visualPart !== null) {
+      this.post(this.visualPart, this.getEngine(this.visualPart), { type: "visualize", part: this.visualPart });
+    }
+  }
 
   /** 全体の音量（0〜1.5。1 = 楽譜どおり）。振幅は値の 2 乗に比例させる。 */
   setMasterVolume(volume: number): void {
@@ -234,7 +261,11 @@ export class Player {
     const key = `${partIndex}:${engine}`;
     let node = this.nodes.get(key);
     if (!node) {
-      node = new AudioWorkletNode(ctx, MODELS[engine].processor, { numberOfInputs: 0, outputChannelCount: [2] });
+      node = new AudioWorkletNode(ctx, MODELS[engine].processor, {
+        numberOfInputs: 0,
+        outputChannelCount: [2],
+        processorOptions: { seed: this.partSeed(partIndex) },
+      });
       node.connect(this.panner(ctx, partIndex));
       node.port.onmessage = (event: MessageEvent<InstrumentOutput>) => {
         // 表示するパートや音源を切り替えた直後に、前の音源から遅れて届いたものは捨てる。
@@ -245,6 +276,9 @@ export class Player {
       // MIDI の音量（CC7）と同じく、振幅を値の 2 乗に比例させる。
       const volume = Math.min(1, part.volume);
       node.port.postMessage({ type: "gain", part: partIndex, gain: volume * volume } satisfies InstrumentMessage);
+      if (this.vibratoScale !== 1) {
+        node.port.postMessage({ type: "vibrato", scale: this.vibratoScale } satisfies InstrumentMessage);
+      }
     }
     return node;
   }

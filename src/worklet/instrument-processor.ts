@@ -9,9 +9,9 @@ declare const sampleRate: number;
 declare const currentFrame: number;
 declare class AudioWorkletProcessor {
   readonly port: MessagePort;
-  constructor();
+  constructor(options?: { processorOptions?: Record<string, unknown> });
 }
-declare function registerProcessor(name: string, ctor: new () => AudioWorkletProcessor): void;
+declare function registerProcessor(name: string, ctor: new (options?: { processorOptions?: Record<string, unknown> }) => AudioWorkletProcessor): void;
 
 /** 予約済みのイベント。key が -1 のものはペダル（on = 踏む）。 */
 interface QueuedNote {
@@ -29,15 +29,19 @@ interface QueuedNote {
 const PEDAL = -1;
 
 /** 音源を AudioWorklet のプロセッサーとして登録する。 */
-export function registerInstrument(name: string, createEngine: (sampleRate: number) => InstrumentEngine): void {
+export function registerInstrument(
+  name: string,
+  createEngine: (sampleRate: number, options?: Record<string, unknown>) => InstrumentEngine,
+): void {
   class InstrumentProcessor extends AudioWorkletProcessor {
-    private engine = createEngine(sampleRate);
+    private engine: InstrumentEngine;
     /** 発音時刻の順に並べた予約済みイベント。 */
     private queue: QueuedNote[] = [];
     private disposed = false;
 
-    constructor() {
-      super();
+    constructor(options?: { processorOptions?: Record<string, unknown> }) {
+      super(options);
+      this.engine = createEngine(sampleRate, options?.processorOptions);
       this.port.onmessage = (event: MessageEvent<InstrumentMessage>) => this.handle(event.data);
     }
 
@@ -59,6 +63,9 @@ export function registerInstrument(name: string, createEngine: (sampleRate: numb
           break;
         case "gain":
           this.engine.setPartGain(message.part, message.gain);
+          break;
+        case "vibrato":
+          this.engine.setVibratoScale?.(message.scale);
           break;
         case "silence":
           // 予約済みのイベントも取り消す。

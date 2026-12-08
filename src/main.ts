@@ -1,6 +1,7 @@
 import { OpenSheetMusicDisplay, PointF2D } from "opensheetmusicdisplay";
 import type { ScoreFile } from "./api";
 import { Player, type Engine } from "./player";
+import instrumentIcons from "./instrument-icons.svg?raw";
 import { buildPerformance, type Part, type Performance, type Step } from "./score";
 import { Score3D, SCORE_3D_EFFECTS, type Score3DEffect } from "./score3d";
 import { drawScoreMarks, markClass, SCORE_MARKS } from "./score-marks";
@@ -14,6 +15,8 @@ function $<T extends HTMLElement>(id: string): T {
   if (!el) throw new Error(`#${id} がありません`);
   return el as T;
 }
+
+document.body.insertAdjacentHTML("afterbegin", instrumentIcons);
 
 const playButton = $<HTMLButtonElement>("play");
 const stopButton = $<HTMLButtonElement>("stop");
@@ -127,8 +130,36 @@ const instrumentPanel = new InstrumentPanel($<HTMLCanvasElement>("visual-canvas"
 player.onVisual = (snapshots) => instrumentPanel.push(snapshots);
 
 const settingVisual = $<HTMLInputElement>("setting-visual");
+const settingSeed = $<HTMLInputElement>("setting-seed");
+const settingSeedRandom = $<HTMLButtonElement>("setting-seed-random");
+const settingVibrato = $<HTMLInputElement>("setting-vibrato");
+const settingVibratoValue = $<HTMLOutputElement>("setting-vibrato-value");
+const INSTRUMENT_SEED_KEY = "instrument-seed";
+const DEFAULT_INSTRUMENT_SEED = 1;
+const VIBRATO_SCALE_KEY = "vibrato-scale";
+const DEFAULT_VIBRATO_SCALE = 100;
 const VISUAL_OPEN_KEY = "visual-open";
 let visualOpen = settings.getItem(VISUAL_OPEN_KEY) !== "0";
+
+function setVibratoPercent(percent: number, save = true): void {
+  const value = Math.min(200, Math.max(0, Math.round(percent)));
+  settingVibrato.value = String(value);
+  settingVibratoValue.textContent = `${value}%`;
+  player.setVibratoScale(value / 100);
+  if (save) settings.setItem(VIBRATO_SCALE_KEY, String(value));
+}
+const savedVibrato = Number(settings.getItem(VIBRATO_SCALE_KEY));
+setVibratoPercent(Number.isFinite(savedVibrato) && settings.getItem(VIBRATO_SCALE_KEY) !== null ? savedVibrato : DEFAULT_VIBRATO_SCALE, false);
+settingVibrato.addEventListener("input", () => setVibratoPercent(Number(settingVibrato.value)));
+
+function parseSeed(raw: string | null): number {
+  if (raw === null || raw.trim() === "") return DEFAULT_INSTRUMENT_SEED;
+  const n = Number(raw);
+  return Number.isFinite(n) ? Math.min(9999, Math.max(0, Math.round(n))) : DEFAULT_INSTRUMENT_SEED;
+}
+const initialSeed = parseSeed(settings.getItem(INSTRUMENT_SEED_KEY));
+settingSeed.value = String(initialSeed);
+player.setInstrumentSeed(initialSeed);
 
 /** パネルの開閉・表示するパート・そのパートの音源に合わせて、表示と音源からのデータの送信を切り替える。 */
 function updateVisual(): void {
@@ -139,12 +170,25 @@ function updateVisual(): void {
   const partIndex = visualPartSelect.value === "" ? undefined : Number(visualPartSelect.value);
   const engine = partIndex === undefined ? undefined : player.getEngine(partIndex);
   const shown = visualOpen && engine !== undefined;
-  instrumentPanel.setInstrument(shown ? engine : null);
+  instrumentPanel.setInstrument(shown ? engine : null, partIndex === undefined ? 0 : player.partSeed(partIndex));
   // 閉じている間は、音源からデータを送らせない。
   player.setVisualPart(shown ? partIndex! : null);
   visualNote.textContent =
     engine === undefined ? "楽譜を開くと表示されます" : visualNoteFor(engine);
 }
+
+function setInstrumentSeed(seed: number): void {
+  const value = Math.min(9999, Math.max(0, Math.round(seed) || 0));
+  settingSeed.value = String(value);
+  player.setInstrumentSeed(value);
+  settings.setItem(INSTRUMENT_SEED_KEY, String(value));
+  updateVisual();
+}
+settingSeed.addEventListener("change", () => setInstrumentSeed(Number(settingSeed.value)));
+settingSeedRandom.addEventListener("click", () => {
+  const next = 1 + Math.floor(Math.random() * 9999);
+  setInstrumentSeed(next);
+});
 
 /** 表示するパートの選択肢を作り直す。最初のパートを選ぶ。 */
 function setupVisualParts(perf: Performance): void {
@@ -354,7 +398,19 @@ function renderParts(perf: Performance, scoreName: string, partSounds: string[])
         player.setSolo(part.index, solo);
         updatePartStates();
       });
-      row.append(name, onButton, soloButton);
+      const initialEngine = savedEngine(scoreName, part, sounds[part.index] ?? "");
+      const svgNS = "http://www.w3.org/2000/svg";
+      const icon = document.createElementNS(svgNS, "svg");
+      icon.classList.add("part-icon");
+      icon.setAttribute("aria-hidden", "true");
+      const glyph = document.createElementNS(svgNS, "use");
+      const showInstrument = (engine: Engine | "drum") => {
+        glyph.setAttribute("href", "#instrument-" + engine.replace(/2$/, ""));
+      };
+      showInstrument(part.isDrum ? "drum" : initialEngine);
+      icon.append(glyph);
+      name.title = name.textContent;
+      row.append(icon, name, onButton, soloButton);
       li.dataset.part = String(part.index);
       li.append(row);
       if (!part.isDrum) {
@@ -363,10 +419,11 @@ function renderParts(perf: Performance, scoreName: string, partSounds: string[])
         for (const engine of Object.keys(ENGINE_LABELS) as Engine[]) {
           select.add(new Option(ENGINE_LABELS[engine], engine));
         }
-        select.value = savedEngine(scoreName, part, sounds[part.index] ?? "");
+        select.value = initialEngine;
         player.setEngine(part.index, select.value as Engine);
         select.addEventListener("change", () => {
           const engine = select.value as Engine;
+          showInstrument(engine);
           player.setEngine(part.index, engine);
           settings.setItem(engineKey(scoreName, part.index), engine);
           // 左右の位置を自分で決めていなければ、新しい音源の既定の位置にする。

@@ -155,6 +155,19 @@
           <output id="setting-echo-value" for="setting-echo">0%</output>
         </label>
       </section>
+      <section aria-labelledby="settings-synth-title">
+        <h3 id="settings-synth-title">音源</h3>
+        <label class="setting">
+          <span title="擦弦楽器のビブラートの深さ（100% が既定、0% でノンビブラート）">ビブラートの強さ</span>
+          <input id="setting-vibrato" type="range" min="0" max="200" value="100" />
+          <output id="setting-vibrato-value" for="setting-vibrato">100%</output>
+        </label>
+        <div class="setting">
+          <label for="setting-seed" title="同じ番号なら同じ楽器の個体差を再現します。0 で個体差なし">楽器の個体シード</label>
+          <input id="setting-seed" type="number" min="0" max="9999" step="1" value="1" />
+          <button id="setting-seed-random" type="button" class="small" title="別のシードをランダムに選ぶ">変更</button>
+        </div>
+      </section>
     </dialog>
     <script type="module" src="/src/main.ts"></script>
   </body>

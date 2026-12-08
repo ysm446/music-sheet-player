@@ -60,14 +60,14 @@ export class BowedView implements View {
   /** 倍音の強さ（dB）に足して、図の上端を 0 にそろえる値。 */
   private levelOffset: number;
 
-  constructor(strings: BowedStrings, instrument: BowedInstrumentName) {
+  constructor(strings: BowedStrings, instrument: BowedInstrumentName, bodySeed = 0) {
     this.strings = strings;
     const lowestOpen = 440 * 2 ** ((strings[strings.length - 1][1] - 69) / 12);
     this.lowFreq = lowestOpen * SPECTRUM_BELOW;
     this.highFreq = Math.min(SPECTRUM_TOP, this.lowFreq * 2 ** SPECTRUM_OCTAVES);
     const ratio = this.highFreq / this.lowFreq;
     const frequencies = Array.from({ length: SPECTRUM_POINTS }, (_, i) => this.lowFreq * ratio ** (i / (SPECTRUM_POINTS - 1)));
-    const response = bodyResponse(instrument, frequencies);
+    const response = bodyResponse(instrument, frequencies, bodySeed);
     const peak = response.reduce((a, b) => Math.max(a, b), 1e-9);
     this.levelOffset = 20 * Math.log10(peak) + SPECTRUM_HEADROOM;
     this.bodyDb = response.map((value) => 20 * Math.log10(Math.max(value / peak, 1e-9)));

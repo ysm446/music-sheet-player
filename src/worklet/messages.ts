@@ -4,6 +4,8 @@ export type InstrumentMessage =
   /** ダンパーペダルを踏む／離す。ペダルのない楽器は無視する。 */
   | { type: "pedal"; down: boolean; part: number; time: number }
   | { type: "gain"; part: number; gain: number }
+  /** ビブラートの深さの倍率（1 = 既定、0 = なし、2 = 2 倍）。ビブラートのない楽器は無視する。 */
+  | { type: "vibrato"; scale: number }
   /** 鳴っている音と予約済みの音を消し、ペダルも離す。part を省くと全パート。 */
   | { type: "silence"; part?: number }
   /** 楽器の動きの表示用に、このパートの楽器の状態を送り始める。null で止める。 */
@@ -85,6 +87,8 @@ export interface InstrumentEngine {
   noteOff(part: number, key: number): void;
   setPedal(part: number, down: boolean): void;
   setPartGain(part: number, gain: number): void;
+  /** ビブラートの深さの倍率（0〜2）。ビブラートのない楽器は実装しなくてよい。 */
+  setVibratoScale?(scale: number): void;
   /** 鳴っている音をすぐに消す。part を省くと全パート。 */
   silence(part?: number): void;
   /** outL / outR の [start, end) に出力を書き込む。 */

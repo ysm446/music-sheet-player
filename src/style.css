@@ -238,11 +238,13 @@ input[type="range"]:disabled {
   display: none;
 }
 
-.setting > span {
+.setting > span,
+.setting > label {
   flex: 1;
 }
 
-.setting select {
+.setting select,
+.setting input[type="number"] {
   min-width: 150px;
   padding: 3px 6px;
   font: inherit;
@@ -250,6 +252,13 @@ input[type="range"]:disabled {
   background: var(--control);
   border: 1px solid var(--control-border);
   border-radius: 4px;
+}
+
+.setting input[type="number"] {
+  min-width: 0;
+  width: 78px;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
 }
 
 .setting input[type="range"] {
@@ -321,6 +330,17 @@ input[type="range"]:disabled {
   align-items: center;
 }
 
+.part-icon {
+  width: 20px;
+  height: 20px;
+  flex: none;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.5;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
 .part-name {
   flex: 1;
   min-width: 0;
@@ -329,7 +349,8 @@ input[type="range"]:disabled {
   white-space: nowrap;
 }
 
-.parts li.silent .part-name {
+.parts li.silent .part-name,
+.parts li.silent .part-icon {
   color: var(--muted);
 }
 

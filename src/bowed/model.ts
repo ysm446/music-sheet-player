@@ -71,6 +71,9 @@ const LIFT_DELAY = 0.07;
 
 /** ビブラートが始まってから、深さが最大になるまでの時間（秒）。 */
 const VIBRATO_RAMP = 0.35;
+/** 改良版モデルのビブラート: 立ち上がりを早め、指を寝かせる方向（下側）へわずかに偏らせて自然に深く歌わせる。 */
+const ENHANCED_VIBRATO_RAMP = 0.25;
+const ENHANCED_VIBRATO_BIAS = 0.22;
 /**
  * ひと弓の中での弓の速さの変化。弾き始めは少し抑え、途中でふくらませ、終わりに向けて抜く。
  * 圧力も弓の速さに比例させて動かす（比を保たないと、振動が不安定になったり音程が下がったりする）。
@@ -228,8 +231,8 @@ export const BOWED_INSTRUMENTS = {
     toneScale: 1,
     bowHiss: 1,
     vibratoRate: 5.7,
-    vibratoDepth: 0.008,
-    vibratoDelay: 0.2,
+    vibratoDepth: 0.0115,
+    vibratoDelay: 0.15,
     lowestOpen: 55,
     openStrings: [55, 62, 69, 76],
     fingerSpan: 7,
@@ -259,8 +262,8 @@ export const BOWED_INSTRUMENTS = {
     toneScale: 0.85,
     bowHiss: 1,
     vibratoRate: 5.4,
-    vibratoDepth: 0.0055,
-    vibratoDelay: 0.22,
+    vibratoDepth: 0.0075,
+    vibratoDelay: 0.17,
     lowestOpen: 48,
     openStrings: [48, 55, 62, 69],
     fingerSpan: 7,
@@ -290,8 +293,8 @@ export const BOWED_INSTRUMENTS = {
     toneScale: 0.6,
     bowHiss: 1,
     vibratoRate: 5.0,
-    vibratoDepth: 0.005,
-    vibratoDelay: 0.25,
+    vibratoDepth: 0.0072,
+    vibratoDelay: 0.19,
     lowestOpen: 36,
     openStrings: [36, 43, 50, 57],
     fingerSpan: 4,
@@ -322,8 +325,8 @@ export const BOWED_INSTRUMENTS = {
     toneScale: 0.45,
     bowHiss: 1,
     vibratoRate: 4.6,
-    vibratoDepth: 0.0035,
-    vibratoDelay: 0.3,
+    vibratoDepth: 0.0045,
+    vibratoDelay: 0.24,
     lowestOpen: 28,
     openStrings: [28, 33, 38, 43],
     fingerSpan: 2,
@@ -438,7 +441,7 @@ class Body {
   private diffuseL: ShortAllpass[] = [];
   private diffuseR: ShortAllpass[] = [];
 
-  constructor(fs: number, instrument: BowedInstrument) {
+  constructor(fs: number, instrument: BowedInstrument, bodySeed = 0) {
     this.enhanced = Boolean(instrument.enhanced);
     // 大きい楽器ほど駒のカットオフを低く、木箱の拡散遅延を長くする（バイオリンは倍率 1）。
     const bodyCutoff = ENHANCED_BODY_CUTOFF * instrument.bodyScaleHigh;
@@ -465,16 +468,29 @@ class Body {
       const blend = Math.min(1, Math.max(0, Math.log2(violinFreq / 700) / 2));
       return violinFreq * (instrument.bodyScaleLow + (instrument.bodyScaleHigh - instrument.bodyScaleLow) * blend);
     };
+    // 個体シード（bodySeed !== 0）があるときは、木材の個体差として主要共鳴の周波数・強さ・Q と細かい共鳴の並びを少し変える。
+    let modeSeed = (bodySeed >>> 0) || 1;
+    const modeRand = (): number => {
+      modeSeed ^= modeSeed << 13;
+      modeSeed ^= modeSeed >>> 17;
+      modeSeed ^= modeSeed << 5;
+      modeSeed >>>= 0;
+      return modeSeed / 4294967296;
+    };
+    const bodyTilt = bodySeed !== 0 ? 1 + 0.04 * (modeRand() - 0.5) : 1;
     BODY_MODES.forEach(([violinFreq, q, gain, pan], i) => {
-      const freq = scaled(violinFreq);
+      const fVar = bodySeed !== 0 ? bodyTilt * (1 + 0.07 * (modeRand() - 0.5)) : 1;
+      const qVar = bodySeed !== 0 ? 1 + 0.2 * (modeRand() - 0.5) : 1;
+      const gVar = bodySeed !== 0 ? 1 + 0.28 * (modeRand() - 0.5) : 1;
+      const freq = scaled(violinFreq * fVar);
       // 改良版は低域（700 Hz 以下）を中央寄りに定位させる（実物の低域はほぼ無指向性）。
       const modePan = this.enhanced && violinFreq <= 700 ? pan * 0.25 : pan;
       // 隣り合う共鳴の符号を変えて、間の周波数が打ち消し合って深い谷になるのを避ける。
-      this.add(fs, freq, q, (i % 2 === 0 ? 1 : -1) * gain, modePan);
+      this.add(fs, freq, q * qVar, (i % 2 === 0 ? 1 : -1) * gain * gVar, modePan);
     });
     if (fineCount === 0) return;
 
-    let seed = 0x9e3779b9;
+    let seed = ((0x9e3779b9 ^ (bodySeed >>> 0)) >>> 0) || 1;
     const random = (): number => {
       seed ^= seed << 13;
       seed ^= seed >>> 17;
@@ -693,9 +709,9 @@ class SympatheticStrings {
  * 表示用: 胴の特性（周波数ごとの応答の大きさ）。BowedSnapshot.harmonics に掛けると、聞こえる強さになる。
  * 音源は出力の 2 倍のサンプリング周波数で計算するので、同じ条件（48 kHz の 2 倍）で求める。
  */
-export function bodyResponse(instrument: BowedInstrumentName, frequencies: ArrayLike<number>): Float32Array {
+export function bodyResponse(instrument: BowedInstrumentName, frequencies: ArrayLike<number>, bodySeed = 0): Float32Array {
   const fs = 48000 * OVERSAMPLE;
-  const body = new Body(fs, BOWED_INSTRUMENTS[instrument]);
+  const body = new Body(fs, BOWED_INSTRUMENTS[instrument], bodySeed);
   const out = new Float32Array(frequencies.length);
   for (let i = 0; i < out.length; i++) out[i] = body.magnitude(fs, frequencies[i]);
   return out;
@@ -1004,6 +1020,11 @@ export class BowedEngine implements InstrumentEngine {
   private sympathetic?: SympatheticStrings;
   private readonly enhanced: boolean;
   private readonly decimation: readonly number[];
+  /** 個体シードによる音色・ビブラートのわずかな個体差（0 のときは 1）。 */
+  private readonly seedToneScale: number;
+  private readonly seedVibratoScale: number;
+  /** 設定画面から変えられるビブラートの深さの倍率（1 = 既定、0 = なし）。 */
+  private vibratoMaster = 1;
   /**
    * パートごとに奏者の違い（調弦、弓の立ち上がり、音色のわずかな差）を付けるか。バイオリンだけ。
    * 左右の位置は音源では付けない（再生側が、パートごとの左右の位置として付ける）。
@@ -1020,7 +1041,7 @@ export class BowedEngine implements InstrumentEngine {
   private returned = new Float32Array(64);
   private periodBuffer = new Float32Array(64);
 
-  constructor(sampleRate: number, instrument: BowedInstrumentName = "violin") {
+  constructor(sampleRate: number, instrument: BowedInstrumentName = "violin", bodySeed = 0) {
     this.instrument = BOWED_INSTRUMENTS[instrument];
     this.fs = sampleRate * OVERSAMPLE;
     const lowest = 440 * 2 ** ((MIN_KEY - 69) / 12);
@@ -1028,8 +1049,23 @@ export class BowedEngine implements InstrumentEngine {
     while (size < (this.fs / lowest) * 1.05 + 8) size *= 2;
     this.mask = size - 1;
     for (let i = 0; i < MAX_VOICES; i++) this.voices.push(new Voice(size));
-    this.body = new Body(this.fs, this.instrument);
+    this.body = new Body(this.fs, this.instrument, bodySeed);
     this.enhanced = Boolean(this.instrument.enhanced);
+    if (bodySeed !== 0) {
+      let s = (Math.imul(bodySeed >>> 0, 2246822519) ^ 0x85ebca6b) >>> 0 || 1;
+      const next = (): number => {
+        s ^= s << 13;
+        s ^= s >>> 17;
+        s ^= s << 5;
+        s >>>= 0;
+        return s / 4294967296;
+      };
+      this.seedToneScale = 1 + 0.1 * (next() - 0.5);
+      this.seedVibratoScale = 1 + 0.08 * (next() - 0.5);
+    } else {
+      this.seedToneScale = 1;
+      this.seedVibratoScale = 1;
+    }
     if (this.enhanced) this.sympathetic = new SympatheticStrings(this.fs, this.instrument.openStrings, this.instrument.toneScale);
     this.decimation = this.enhanced ? DECIMATION_ENHANCED : DECIMATION;
     this.historyL = new Float64Array(this.decimation.length);
@@ -1048,6 +1084,11 @@ export class BowedEngine implements InstrumentEngine {
 
   setPartGain(part: number, gain: number): void {
     this.partGain.set(part, gain);
+  }
+
+  /** ビブラートの深さの倍率（0〜2）。 */
+  setVibratoScale(scale: number): void {
+    this.vibratoMaster = Math.min(2, Math.max(0, scale));
   }
 
   /** 擦弦楽器にペダルはない。 */
@@ -1121,6 +1162,7 @@ export class BowedEngine implements InstrumentEngine {
     let cutoff =
       toneCutoff(velocity, sp.f0, this.instrument.toneScale) *
       sp.stringToneScale *
+      this.seedToneScale *
       bowTone *
       Math.max(1, usualBowPosition(velocity, key) / position) ** TONE_BY_POSITION;
     voice.hissScale = (position / BOW_POSITION) ** HISS_BY_POSITION * (this.enhanced ? (bowUp ? ENHANCED_UP_HISS : ENHANCED_DOWN_HISS) : 1);
@@ -1196,7 +1238,7 @@ export class BowedEngine implements InstrumentEngine {
     voice.vibratoScale = key <= this.instrument.lowestOpen ? 0 : (0.7 + 0.4 * loudness) * (0.9 + 0.2 * this.random(voice));
     voice.attackCoef = 1 - Math.exp(-1 / (attack * this.fs));
     // ビブラートの速さと始まりの位相は、音ごとに少し変える。
-    voice.vibratoRate = previous?.vibratoRate ?? this.instrument.vibratoRate * (0.94 + 0.12 * this.random(voice));
+    voice.vibratoRate = previous?.vibratoRate ?? this.instrument.vibratoRate * this.seedVibratoScale * (0.94 + 0.12 * this.random(voice));
     voice.vibratoPhase = previous?.vibratoPhase ?? 0;
   }
 
@@ -1477,8 +1519,9 @@ export class BowedEngine implements InstrumentEngine {
       if (v.vibratoDip > 0.999) v.vibratoDip = 1;
     }
     // ビブラートは、弓がふくらむところで少し深くなる。改良版はスラー移動直後だけ一瞬浅くする。
-    const vibratoDepth = this.instrument.vibratoDepth * v.vibratoScale * shape * (1 + DRIFT_VIBRATO_DEPTH * drift(2)) * v.vibratoDip;
-    const vibratoRamp = VIBRATO_RAMP * fs;
+    const vibratoDepth =
+      this.instrument.vibratoDepth * v.vibratoScale * this.vibratoMaster * shape * (1 + DRIFT_VIBRATO_DEPTH * drift(2)) * v.vibratoDip;
+    const vibratoRamp = (this.enhanced ? ENHANCED_VIBRATO_RAMP : VIBRATO_RAMP) * fs;
     const killStep = v.kill > 0 ? 1 / (KILL_SECONDS * fs) : 0;
     const gain = sp.outGain * (this.partGain.get(v.part) ?? 1);
     const bus = this.bus;
@@ -1527,13 +1570,14 @@ export class BowedEngine implements InstrumentEngine {
       force += (v.forceTarget - force) * (v.lift > 0 ? this.releaseCoef : this.forceCoef);
       if (v.lift > 0) v.lift--;
 
-      // ビブラート: 指を揺らして弦長（ナット側の遅延）を変える。
+      // ビブラート: 指を揺らして弦長（ナット側の遅延）を変える。改良版は下側寄りにわずかに膨らませる。
       let nutDelay = sp.nutDelay + v.tuningDelay;
       const sinceStart = v.elapsed++ - vibratoStart;
       if (sinceStart > 0) {
         const depth = vibratoDepth * (sinceStart < vibratoRamp ? sinceStart / vibratoRamp : 1);
         v.vibratoPhase += vibratoStep;
-        nutDelay *= 1 - depth * Math.sin(v.vibratoPhase);
+        const osc = enhanced ? Math.sin(v.vibratoPhase) - ENHANCED_VIBRATO_BIAS : Math.sin(v.vibratoPhase);
+        nutDelay *= 1 - depth * osc;
       }
 
       // 駒とナットで反射して弓の位置に戻ってきた波。ナット側は小数の遅延を 4 点で補間して読む。
