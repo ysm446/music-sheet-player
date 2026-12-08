@@ -285,6 +285,7 @@ function createWindow(): void {
     width: 1920,
     height: 1080,
     title: "Music Sheet Player",
+    icon: path.join(here, "..", "public", process.platform === "win32" ? "app-icon.ico" : "app-icon.png"),
     webPreferences: {
       preload: path.join(here, "preload.cjs"),
       contextIsolation: true,
