@@ -2,7 +2,7 @@ import { OpenSheetMusicDisplay, PointF2D } from "opensheetmusicdisplay";
 import type { ScoreFile } from "./api";
 import { Player, type Engine } from "./player";
 import { buildPerformance, type Part, type Performance, type Step } from "./score";
-import { Score3D } from "./score3d";
+import { Score3D, SCORE_3D_EFFECTS, type Score3DEffect } from "./score3d";
 import { DEFAULT_THEME, isThemeId, THEMES, type ThemeId } from "./theme";
 import { InstrumentPanel, visualNote as visualNoteFor } from "./visual";
 import "./style.css";
@@ -401,6 +401,21 @@ function setView3d(on: boolean): void {
 view2dButton.addEventListener("click", () => setView3d(false));
 view3dButton.addEventListener("click", () => setView3d(true));
 settingView3d.addEventListener("change", () => setView3d(settingView3d.checked));
+
+/** 3D 表示で、再生位置が通り過ぎた音符の見せ方。 */
+{
+  const settingEffect = $<HTMLSelectElement>("setting-effect");
+  const EFFECT_KEY = "view-3d-effect";
+  const isEffect = (value: string | null): value is Score3DEffect => (SCORE_3D_EFFECTS as readonly string[]).includes(value ?? "");
+  const saved = localStorage.getItem(EFFECT_KEY);
+  settingEffect.value = isEffect(saved) ? saved : SCORE_3D_EFFECTS[0];
+  score3d.setEffect(settingEffect.value as Score3DEffect);
+  settingEffect.addEventListener("change", () => {
+    if (!isEffect(settingEffect.value)) return;
+    score3d.setEffect(settingEffect.value);
+    localStorage.setItem(EFFECT_KEY, settingEffect.value);
+  });
+}
 
 /** 3D 表示で 1 秒に描く回数の上限（30 / 60 / 0 = 上限なし）。 */
 {

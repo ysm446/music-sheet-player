@@ -3,7 +3,7 @@
  *
  * 表示用とは別の OSMD で、楽譜を 1 段の横長（改行なし）に描き、その SVG の図形を three.js で空間に置く。
  * 図形そのものは平ら（厚みなし）で、紙にあたる面は描かない（楽譜が空中に浮いて見える）。
- * カメラは再生位置に合わせて五線に沿って進み、再生位置が通り過ぎた音符は、浮き上がって回りながら粒になって消える。
+ * カメラは再生位置に合わせて五線に沿って進み、再生位置が通り過ぎた音符は消えていく（見せ方は SCORE_3D_EFFECTS から選ぶ）。
  * 消え方は「再生位置より左にどれだけ離れたか」だけで決まる（頂点シェーダーで計算する）ので、
  * 再生位置を戻したり、反復で前に戻ったりすると、その先の音符はまた現れる。
  *
@@ -25,6 +25,14 @@ export interface Score3DColors {
   /** 再生位置と、鳴っている音符の色。 */
   accent: string;
 }
+
+/**
+ * 再生位置が通り過ぎた音符の見せ方。
+ * float: 浮き上がって回りながら粒になって消える。fade: その場で粒になって消える。
+ * dim: 消さずに薄くして残す。fall: 少し跳ねてから落ちていき、粒になって消える。
+ */
+export const SCORE_3D_EFFECTS = ["float", "fade", "dim", "fall"] as const;
+export type Score3DEffect = (typeof SCORE_3D_EFFECTS)[number];
 
 /** 図形の種類（頂点ごとに持つ）。動かないもの 2 種と、再生位置が通ると消えるもの 2 種。 */
 const KIND_STAFF = 0; // 五線
@@ -206,8 +214,8 @@ function buildGeometry(svgText: string): Built {
     geometry.setAttribute("aPivot", new THREE.Float32BufferAttribute(chunk.pivots, 4));
     geometry.setIndex(new THREE.Uint32BufferAttribute(chunk.indices, 1));
     geometry.computeBoundingSphere();
-    // 消えていく音符は元の位置から浮き上がるので、描く／描かないの判定の範囲を広げておく。
-    if (geometry.boundingSphere) geometry.boundingSphere.radius += 200;
+    // 消えていく音符は元の位置から浮き上がったり落ちたりするので、描く／描かないの判定の範囲を広げておく。
+    if (geometry.boundingSphere) geometry.boundingSphere.radius += 450;
     geometries.push(geometry);
   }
   return { chunks: geometries, noteX, bounds };
@@ -216,9 +224,11 @@ function buildGeometry(svgText: string): Built {
 const VERTEX_SHADER = /* glsl */ `
   attribute vec4 aPivot;
   uniform float uPlay;
+  uniform float uEffect;
   varying float vDepth;
   varying float vKind;
   varying float vFade;
+  varying float vDim;
   varying float vGlow;
 
   float hash(vec2 p) {
@@ -234,29 +244,56 @@ const VERTEX_SHADER = /* glsl */ `
     vec3 pos = position;
     float fade = 0.0;
     float glow = 0.0;
+    float dim = 0.0;
     if (kind > 1.5) {
       // 再生位置がどれだけ先へ進んだか。通った瞬間に光り、少し進んでから消え始める。
       float d = uPlay - aPivot.x;
-      float p = clamp((d - 14.0) / 90.0, 0.0, 1.0);
-      fade = p * p * (3.0 - 2.0 * p);
       glow = d < 0.0 ? exp(-d * d / 36.0) : exp(-d / 30.0);
+      bool isNote = kind > 2.5;
+      float r1 = hash(aPivot.xy);
+      float r2 = hash(aPivot.yx + 3.7);
       vec3 rel = pos - aPivot.xyz;
-      if (kind > 2.5) {
-        float r1 = hash(aPivot.xy);
-        float r2 = hash(aPivot.yx + 3.7);
-        vec3 axis = normalize(vec3(r1 - 0.5, r2 - 0.5, 0.5));
-        rel = rotate(rel, axis, fade * (2.0 + 3.0 * r1));
-        rel *= (1.0 + 0.3 * glow) * (1.0 - fade * fade);
-        pos = aPivot.xyz + rel + vec3(-12.0 * fade * r2, 55.0 * fade * fade * (0.5 + r1), 45.0 * fade * (0.4 + r2));
+      if (isNote) rel *= 1.0 + 0.3 * glow;
+      if (uEffect < 0.5) {
+        // 浮き上がる: 回りながら縮んで、粒になって消える。横に長いものは、通ったところから細くなる。
+        float p = clamp((d - 14.0) / 90.0, 0.0, 1.0);
+        fade = p * p * (3.0 - 2.0 * p);
+        if (isNote) {
+          vec3 axis = normalize(vec3(r1 - 0.5, r2 - 0.5, 0.5));
+          rel = rotate(rel, axis, fade * (2.0 + 3.0 * r1)) * (1.0 - fade * fade);
+          pos = aPivot.xyz + rel + vec3(-12.0 * fade * r2, 55.0 * fade * fade * (0.5 + r1), 45.0 * fade * (0.4 + r2));
+        } else {
+          pos = aPivot.xyz + rel * (1.0 - fade) + vec3(0.0, 0.0, 12.0 * fade);
+        }
+      } else if (uEffect < 1.5) {
+        // その場で消える: 動かさず、粒になって消える。
+        float p = clamp((d - 14.0) / 70.0, 0.0, 1.0);
+        fade = p * p * (3.0 - 2.0 * p);
+        pos = aPivot.xyz + rel;
+      } else if (uEffect < 2.5) {
+        // 薄くなる: 消さずに、背景の色に近づけて残す。
+        float p = clamp((d - 14.0) / 50.0, 0.0, 1.0);
+        dim = 0.78 * p * p * (3.0 - 2.0 * p);
+        pos = aPivot.xyz + rel;
       } else {
-        rel *= 1.0 - fade;
-        pos = aPivot.xyz + rel + vec3(0.0, 0.0, 12.0 * fade);
+        // 跳ねて落ちる: 少し跳ね上がってから、傾きながら落ちていき、途中から粒になって消える。
+        float p = clamp((d - 8.0) / 240.0, 0.0, 1.0);
+        fade = smoothstep(0.4, 1.0, p);
+        float drop = (130.0 + 60.0 * r1) * p - 520.0 * p * p;
+        if (isNote) {
+          rel = rotate(rel, vec3(0.0, 0.0, 1.0), (r1 - 0.5) * 5.0 * p);
+          pos = aPivot.xyz + rel + vec3((r2 - 0.5) * 36.0 * p, drop, 0.0);
+        } else {
+          // 横に長いものは、通ったところから順に落ちる（しなって崩れるように見える）。
+          pos = aPivot.xyz + rel + vec3(0.0, 150.0 * p - 520.0 * p * p, 0.0);
+        }
       }
     }
     vec4 view = modelViewMatrix * vec4(pos, 1.0);
     vDepth = -view.z;
     vKind = kind;
     vFade = fade;
+    vDim = dim;
     vGlow = glow;
     gl_Position = projectionMatrix * view;
   }
@@ -272,6 +309,7 @@ const FRAGMENT_SHADER = /* glsl */ `
   varying float vDepth;
   varying float vKind;
   varying float vFade;
+  varying float vDim;
   varying float vGlow;
 
   float hash(vec2 p) {
@@ -283,6 +321,7 @@ const FRAGMENT_SHADER = /* glsl */ `
     if (vFade > 0.0 && hash(floor(gl_FragCoord.xy)) < vFade * 1.15 - 0.1) discard;
     vec3 color = vKind < 0.5 ? uStaff : uMusic;
     color = mix(color, uAccent, clamp(vGlow, 0.0, 1.0) * 0.9);
+    color = mix(color, uBackground, vDim);
     color = mix(color, uBackground, smoothstep(uFogNear, uFogFar, vDepth));
     gl_FragColor = vec4(color, 1.0);
     #include <colorspace_fragment>
@@ -335,6 +374,7 @@ export class Score3D {
       side: THREE.DoubleSide,
       uniforms: {
         uPlay: { value: 0 },
+        uEffect: { value: 0 },
         uMusic: { value: new THREE.Color() },
         uStaff: { value: new THREE.Color() },
         uBackground: { value: new THREE.Color() },
@@ -512,6 +552,12 @@ export class Score3D {
       };
       this.frameId = requestAnimationFrame(loop);
     }
+  }
+
+  /** 再生位置が通り過ぎた音符の見せ方を選ぶ。どれも頂点シェーダーの計算を切り替えるだけで、描く量は変わらない。 */
+  setEffect(effect: Score3DEffect): void {
+    this.material.uniforms.uEffect.value = SCORE_3D_EFFECTS.indexOf(effect);
+    this.render();
   }
 
   /** 1 秒に描く回数の上限を決める。0 は上限なし（画面の更新に合わせる）。 */
