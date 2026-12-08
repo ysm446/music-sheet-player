@@ -162,12 +162,20 @@
           <input id="setting-vibrato" type="range" min="0" max="200" value="100" />
           <output id="setting-vibrato-value" for="setting-vibrato">100%</output>
         </label>
+        <label class="setting">
+          <span title="拍の抑揚・発音タイミング・強弱にごく自然なゆらぎを加えます（0% で楽譜どおり）">ヒューマナイズ</span>
+          <input id="setting-humanize" type="range" min="0" max="100" value="50" />
+          <output id="setting-humanize-value" for="setting-humanize">50%</output>
+        </label>
         <div class="setting">
           <label for="setting-seed" title="同じ番号なら同じ楽器の個体差を再現します。0 で個体差なし">楽器の個体シード</label>
           <input id="setting-seed" type="number" min="0" max="9999" step="1" value="1" />
           <button id="setting-seed-random" type="button" class="small" title="別のシードをランダムに選ぶ">変更</button>
         </div>
       </section>
+      <footer class="settings-footer">
+        <button id="settings-reset-all" type="button" class="small">すべて既定値に戻す</button>
+      </footer>
     </dialog>
     <script type="module" src="/src/main.ts"></script>
   </body>

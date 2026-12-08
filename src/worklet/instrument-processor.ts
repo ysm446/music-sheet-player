@@ -67,6 +67,9 @@ export function registerInstrument(
         case "vibrato":
           this.engine.setVibratoScale?.(message.scale);
           break;
+        case "ensemble":
+          this.engine.setEnsemble?.(message.on);
+          break;
         case "silence":
           // 予約済みのイベントも取り消す。
           this.queue = message.part === undefined ? [] : this.queue.filter((n) => n.part !== message.part);

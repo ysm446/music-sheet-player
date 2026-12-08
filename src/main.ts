@@ -134,10 +134,14 @@ const settingSeed = $<HTMLInputElement>("setting-seed");
 const settingSeedRandom = $<HTMLButtonElement>("setting-seed-random");
 const settingVibrato = $<HTMLInputElement>("setting-vibrato");
 const settingVibratoValue = $<HTMLOutputElement>("setting-vibrato-value");
+const settingHumanize = $<HTMLInputElement>("setting-humanize");
+const settingHumanizeValue = $<HTMLOutputElement>("setting-humanize-value");
 const INSTRUMENT_SEED_KEY = "instrument-seed";
 const DEFAULT_INSTRUMENT_SEED = 1;
 const VIBRATO_SCALE_KEY = "vibrato-scale";
 const DEFAULT_VIBRATO_SCALE = 100;
+const HUMANIZE_KEY = "humanize";
+const DEFAULT_HUMANIZE = 50;
 const VISUAL_OPEN_KEY = "visual-open";
 let visualOpen = settings.getItem(VISUAL_OPEN_KEY) !== "0";
 
@@ -151,6 +155,17 @@ function setVibratoPercent(percent: number, save = true): void {
 const savedVibrato = Number(settings.getItem(VIBRATO_SCALE_KEY));
 setVibratoPercent(Number.isFinite(savedVibrato) && settings.getItem(VIBRATO_SCALE_KEY) !== null ? savedVibrato : DEFAULT_VIBRATO_SCALE, false);
 settingVibrato.addEventListener("input", () => setVibratoPercent(Number(settingVibrato.value)));
+
+function setHumanizePercent(percent: number, save = true): void {
+  const value = Math.min(100, Math.max(0, Math.round(percent)));
+  settingHumanize.value = String(value);
+  settingHumanizeValue.textContent = `${value}%`;
+  player.setHumanize(value / 100);
+  if (save) settings.setItem(HUMANIZE_KEY, String(value));
+}
+const savedHumanize = Number(settings.getItem(HUMANIZE_KEY));
+setHumanizePercent(Number.isFinite(savedHumanize) && settings.getItem(HUMANIZE_KEY) !== null ? savedHumanize : DEFAULT_HUMANIZE, false);
+settingHumanize.addEventListener("input", () => setHumanizePercent(Number(settingHumanize.value)));
 
 function parseSeed(raw: string | null): number {
   if (raw === null || raw.trim() === "") return DEFAULT_INSTRUMENT_SEED;
@@ -300,6 +315,31 @@ function panKey(scoreName: string, partIndex: number): string {
   return `pan:${scoreName}:${partIndex}`;
 }
 
+/** パートの合奏（アンサンブル）設定も、楽譜のファイル名とパートごとに覚えておく。 */
+function ensembleKey(scoreName: string, partIndex: number): string {
+  return `ensemble:${scoreName}:${partIndex}`;
+}
+
+function isBowedEngine(engine: Engine): boolean {
+  return (
+    engine === "violin" ||
+    engine === "violin2" ||
+    engine === "viola" ||
+    engine === "viola2" ||
+    engine === "cello" ||
+    engine === "cello2" ||
+    engine === "contrabass" ||
+    engine === "contrabass2"
+  );
+}
+
+/** 合奏の既定値。Solo パートや少人数編成はオフ、strings.group や 4 パート以上の合奏の擦弦パートはオン。 */
+function defaultEnsemble(part: Part, sound: string, totalParts: number): boolean {
+  if (/\bsolo\b|ソロ/i.test(part.name)) return false;
+  if (sound === "strings.group") return true;
+  return totalParts >= 4;
+}
+
 /**
  * 左右の位置の既定値。バイオリンのパートは、同じ音を重ねたときに聞き分けられるよう、パートごとに少し左右に振る
  * （以前は音源の中で付けていたずれと同じ向き・同じくらいの大きさ。スライダーの刻みに丸める）。ほかの楽器は中央。
@@ -399,6 +439,26 @@ function renderParts(perf: Performance, scoreName: string, partSounds: string[])
         updatePartStates();
       });
       const initialEngine = savedEngine(scoreName, part, sounds[part.index] ?? "");
+      const savedEns = settings.getItem(ensembleKey(scoreName, part.index));
+      let ensemble =
+        savedEns !== null
+          ? savedEns === "1"
+          : isBowedEngine(initialEngine) && defaultEnsemble(part, sounds[part.index] ?? "", perf.parts.length);
+      player.setEnsemble(part.index, ensemble);
+      const ensembleButton = document.createElement("button");
+      ensembleButton.type = "button";
+      ensembleButton.className = "part-ensemble";
+      ensembleButton.textContent = "合";
+      ensembleButton.hidden = part.isDrum || !isBowedEngine(initialEngine);
+      ensembleButton.setAttribute("aria-pressed", String(ensemble));
+      ensembleButton.setAttribute("aria-label", `${part.name} を合奏（アンサンブル）にする`);
+      ensembleButton.title = "合奏（アンサンブル: 複数人の弦の厚みと広がりを付ける）";
+      ensembleButton.addEventListener("click", () => {
+        ensemble = !ensemble;
+        ensembleButton.setAttribute("aria-pressed", String(ensemble));
+        player.setEnsemble(part.index, ensemble);
+        settings.setItem(ensembleKey(scoreName, part.index), ensemble ? "1" : "0");
+      });
       const svgNS = "http://www.w3.org/2000/svg";
       const icon = document.createElementNS(svgNS, "svg");
       icon.classList.add("part-icon");
@@ -410,7 +470,7 @@ function renderParts(perf: Performance, scoreName: string, partSounds: string[])
       showInstrument(part.isDrum ? "drum" : initialEngine);
       icon.append(glyph);
       name.title = name.textContent;
-      row.append(icon, name, onButton, soloButton);
+      row.append(icon, name, onButton, ensembleButton, soloButton);
       li.dataset.part = String(part.index);
       li.append(row);
       if (!part.isDrum) {
@@ -424,6 +484,7 @@ function renderParts(perf: Performance, scoreName: string, partSounds: string[])
         select.addEventListener("change", () => {
           const engine = select.value as Engine;
           showInstrument(engine);
+          ensembleButton.hidden = !isBowedEngine(engine);
           player.setEngine(part.index, engine);
           settings.setItem(engineKey(scoreName, part.index), engine);
           // 左右の位置を自分で決めていなければ、新しい音源の既定の位置にする。
@@ -661,7 +722,115 @@ window.api.onTheme((id) => {
 // ---- 設定のウインドウ ----
 
 const settingsDialog = $<HTMLDialogElement>("settings");
-$<HTMLButtonElement>("settings-open").addEventListener("click", () => settingsDialog.showModal());
+const settingsResetAll = $<HTMLButtonElement>("settings-reset-all");
+const settingResets: { button: HTMLButtonElement; isDefault: () => boolean; reset: () => void }[] = [];
+
+function createResetIcon(): SVGSVGElement {
+  const ns = "http://www.w3.org/2000/svg";
+  const svg = document.createElementNS(ns, "svg");
+  svg.setAttribute("viewBox", "0 0 16 16");
+  svg.setAttribute("width", "14");
+  svg.setAttribute("height", "14");
+  svg.setAttribute("aria-hidden", "true");
+  const path = document.createElementNS(ns, "path");
+  path.setAttribute("fill", "none");
+  path.setAttribute("stroke", "currentColor");
+  path.setAttribute("stroke-width", "1.6");
+  path.setAttribute("stroke-linecap", "round");
+  path.setAttribute("stroke-linejoin", "round");
+  path.setAttribute("d", "M3.2 7.2a5 5 0 1 1 1.1 4.1M3.2 3.8v3.4h3.4");
+  svg.append(path);
+  return svg;
+}
+
+function refreshSettingResets(): void {
+  let anyChanged = false;
+  for (const item of settingResets) {
+    const def = item.isDefault();
+    item.button.disabled = def;
+    if (!def) anyChanged = true;
+  }
+  settingsResetAll.disabled = !anyChanged;
+}
+
+function attachSettingReset(control: HTMLElement, label: string, isDefault: () => boolean, reset: () => void): void {
+  const row = control.closest(".setting");
+  if (!row) return;
+  const button = document.createElement("button");
+  button.type = "button";
+  button.className = "setting-reset";
+  button.title = `${label}を既定値に戻す`;
+  button.setAttribute("aria-label", `${label}を既定値に戻す`);
+  button.append(createResetIcon());
+  button.addEventListener("click", (event) => {
+    event.preventDefault();
+    event.stopPropagation();
+    if (!isDefault()) {
+      reset();
+      refreshSettingResets();
+    }
+  });
+  row.append(button);
+  settingResets.push({ button, isDefault, reset });
+}
+
+{
+  const resetSelect = (el: HTMLSelectElement, def: string, label: string) =>
+    attachSettingReset(el, label, () => el.value === def, () => {
+      el.value = def;
+      el.dispatchEvent(new Event("change"));
+    });
+  const resetCheck = (el: HTMLInputElement, def: boolean, label: string) =>
+    attachSettingReset(el, label, () => el.checked === def, () => {
+      el.checked = def;
+      el.dispatchEvent(new Event("change"));
+    });
+  const resetRange = (el: HTMLInputElement, def: number, label: string) =>
+    attachSettingReset(el, label, () => el.valueAsNumber === def, () => {
+      el.value = String(def);
+      el.dispatchEvent(new Event("input"));
+    });
+
+  resetSelect(settingTheme, DEFAULT_THEME, "テーマ");
+  resetSelect(settingZoom, String(Math.round(DEFAULT_ZOOM * 100)), "楽譜の表示倍率");
+  resetCheck(settingVisual, true, "「楽器の動き」のパネル");
+  for (const input of $<HTMLDivElement>("setting-marks").querySelectorAll<HTMLInputElement>("input[type='checkbox']")) {
+    const name = input.closest(".setting")?.querySelector("span")?.textContent ?? "記号の表示";
+    resetCheck(input, true, name);
+  }
+  resetCheck(settingView3d, false, "3D 表示");
+  resetSelect($<HTMLSelectElement>("setting-effect"), SCORE_3D_EFFECTS[0], "通り過ぎた音符");
+  resetCheck($<HTMLInputElement>("setting-3d-labels"), true, "文字の表示");
+  resetCheck($<HTMLInputElement>("setting-3d-fingerings"), true, "運指の表示");
+  resetSelect(settingFps, DEFAULT_FPS_LIMIT, "FPS の上限");
+  resetRange($<HTMLInputElement>("setting-volume"), 100, "全体の音量");
+  resetRange($<HTMLInputElement>("setting-hall"), 0, "コンサートホール");
+  resetRange($<HTMLInputElement>("setting-echo"), 0, "エコー");
+  resetRange(settingVibrato, DEFAULT_VIBRATO_SCALE, "ビブラートの強さ");
+  resetRange(settingHumanize, DEFAULT_HUMANIZE, "ヒューマナイズ");
+  attachSettingReset(
+    settingSeed,
+    "楽器の個体シード",
+    () => Number(settingSeed.value) === DEFAULT_INSTRUMENT_SEED,
+    () => setInstrumentSeed(DEFAULT_INSTRUMENT_SEED),
+  );
+  refreshSettingResets();
+}
+
+settingsDialog.addEventListener("input", refreshSettingResets);
+settingsDialog.addEventListener("change", refreshSettingResets);
+settingSeedRandom.addEventListener("click", refreshSettingResets);
+settingsResetAll.addEventListener("click", () => {
+  for (const item of settingResets) {
+    if (!item.isDefault()) item.reset();
+  }
+  refreshSettingResets();
+});
+
+$<HTMLButtonElement>("settings-open").addEventListener("click", () => {
+  refreshSettingResets();
+  settingsDialog.showModal();
+});
 $<HTMLButtonElement>("settings-close").addEventListener("click", () => settingsDialog.close());
 // ウインドウの外（暗くなっているところ）を押したら閉じる。
 settingsDialog.addEventListener("click", (event) => {

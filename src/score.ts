@@ -24,6 +24,8 @@ export interface NoteEvent {
   /** アクセントの強さ（0〜1）。アクセント（>）0.7、マルカート（^）1、弱いアクセント 0.4。なければ省く。 */
   accent?: number;
   spiccato?: boolean;
+  /** 小節内の拍の強さ（+1 = 小節頭、+0.35 = 中強拍、0 = 拍の頭、-0.45 = 拍の裏）。ヒューマナイズに使う。 */
+  beatWeight?: number;
 }
 
 /** 奏法の記号から、音の長さの割合とアクセントの強さを決める。 */
@@ -182,7 +184,23 @@ export function buildPerformance(osmd: OpenSheetMusicDisplay): Performance {
         // 強弱は楽譜上の位置で決める（反復で戻っても同じ箇所は同じ強さ）
         const sourceTime = voiceEntry.ParentSourceStaffEntry.AbsoluteTimestamp.RealValue;
         const velocity = dynamics.velocityAt(partIndex, sourceTime);
-        const event: NoteEvent = { time: seconds, duration, key, velocity, partIndex, ...articulation };
+        // 小節内の位置から拍の強さを決める（ヒューマナイズ用）。
+        const inMeasure = voiceEntry.ParentSourceStaffEntry.Timestamp.RealValue;
+        const ts = voiceEntry.ParentSourceStaffEntry.VerticalContainerParent?.ParentMeasure?.ActiveTimeSignature;
+        const num = ts?.Numerator ?? 4;
+        const den = ts?.Denominator ?? 4;
+        const beat = 1 / den;
+        let beatWeight = -0.45;
+        if (inMeasure < 1e-4) {
+          beatWeight = 1;
+        } else if (num === 4 && Math.abs(inMeasure - 2 * beat) < 1e-4) {
+          beatWeight = 0.35;
+        } else if (num === 6 && Math.abs(inMeasure - 3 * beat) < 1e-4) {
+          beatWeight = 0.35;
+        } else if (Math.abs((inMeasure / beat) - Math.round(inMeasure / beat)) < 1e-3) {
+          beatWeight = 0;
+        }
+        const event: NoteEvent = { time: seconds, duration, key, velocity, partIndex, beatWeight, ...articulation };
         notes.push(event);
         if (single) {
           const span = slurs.get(voice);

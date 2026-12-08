@@ -74,6 +74,7 @@ interface TimedEvent {
   bite?: number;
   spiccato?: boolean;
   bowedOnly?: boolean;
+  beatWeight?: number;
 }
 
 /** 同時刻のイベントを送る順番: 消音 → ペダル → 発音。 */
@@ -116,6 +117,32 @@ export class Player {
   private instrumentSeed = 1;
   /** ビブラートの深さの倍率（1 = 既定、0〜2）。 */
   private vibratoScale = 1;
+  /** 演奏のヒューマナイズ量（0 = 楽譜どおり、1 = 最大）。 */
+  private humanize = 0.5;
+  /** 合奏（アンサンブル）がオンのパート番号。 */
+  private ensembles = new Set<number>();
+
+  /** 演奏のヒューマナイズの強さ（0〜1）。再生中でも次の音符からリアルタイムに反映される。 */
+  setHumanize(amount: number): void {
+    this.humanize = Math.min(1, Math.max(0, amount));
+  }
+
+  /** パート・時刻・用途から決定的な疑似乱数（-1〜+1）を返す。個体シードと連動して再現性を保つ。 */
+  private humanizeNoise(partIndex: number, songTime: number, salt: number): number {
+    const tick = Math.round(songTime * 1000);
+    let h = Math.imul(this.instrumentSeed + 1, 2654435761) ^ Math.imul(partIndex + 1, 2246822519) ^ Math.imul(tick, 3266489917) ^ Math.imul(salt, 668265263);
+    h = Math.imul(h ^ (h >>> 15), 2246822519);
+    h = Math.imul(h ^ (h >>> 13), 3266489917);
+    h = (h ^ (h >>> 16)) >>> 0;
+    return (h / 2147483648) - 1;
+  }
+
+  /** パートの合奏（アンサンブル）のオン／オフ。再生中でも即座に反映される。 */
+  setEnsemble(partIndex: number, on: boolean): void {
+    if (on) this.ensembles.add(partIndex);
+    else this.ensembles.delete(partIndex);
+    this.postAll({ type: "ensemble", on }, partIndex);
+  }
 
   /** ビブラートの深さの倍率（0〜2）。再生中でも即座に反映される。 */
   setVibratoScale(scale: number): void {
@@ -279,6 +306,9 @@ export class Player {
       if (this.vibratoScale !== 1) {
         node.port.postMessage({ type: "vibrato", scale: this.vibratoScale } satisfies InstrumentMessage);
       }
+      if (this.ensembles.has(partIndex)) {
+        node.port.postMessage({ type: "ensemble", on: true } satisfies InstrumentMessage);
+      }
     }
     return node;
   }
@@ -328,7 +358,7 @@ export class Player {
       const stroke = strokeEnd(n) - n.time;
       this.events.push({
         time: n.time, on: true, key: n.key, velocity: n.velocity, partIndex: n.partIndex, slurFrom: n.slurFrom, stroke,
-        accent: n.accent, spiccato: n.spiccato, bite: biteOf(n) || undefined,
+        accent: n.accent, spiccato: n.spiccato, bite: biteOf(n) || undefined, beatWeight: n.beatWeight,
       });
       const off = { on: false, key: n.key, velocity: 0, partIndex: n.partIndex };
       this.events.push({ ...off, time: n.time + soundingLength(n), bowedOnly: n.slurUntil === undefined ? undefined : false });
@@ -537,7 +567,7 @@ export class Player {
     const horizon = this.startSongTime + (ctx.currentTime + LOOKAHEAD - this.startCtxTime) * this.rate;
     while (this.nextEventIndex < this.events.length && this.events[this.nextEventIndex].time <= horizon) {
       const e = this.events[this.nextEventIndex++];
-      const time = this.startCtxTime + (e.time - this.startSongTime) / this.rate;
+      let time = this.startCtxTime + (e.time - this.startSongTime) / this.rate;
       if (e.pedal) {
         this.sendPedal(e.partIndex, e.on, time);
         continue;
@@ -545,8 +575,20 @@ export class Player {
       if (e.on && this.isSilent(e.partIndex)) continue;
       const bowed = MODELS[this.getEngine(e.partIndex)].url === bowedProcessorUrl;
       if (e.bowedOnly !== undefined && e.bowedOnly !== bowed) continue;
+      // ヒューマナイズ: 同じパート・同じ楽譜時刻には同じタイミング差を掛け、スラーの境目（noteOff と noteOn）がずれないようにする。
+      if (this.humanize > 0) {
+        const partShift = this.humanize * 0.008 * this.humanizeNoise(e.partIndex, e.time, 1);
+        // 鍵盤などの同時和音は、音ごとにもごく小さなズレを足す（擦弦のスラーには掛けない）。
+        const keyShift = e.on && !bowed ? this.humanize * 0.0025 * this.humanizeNoise(e.partIndex, e.time, 100 + e.key) : 0;
+        time = Math.max(ctx.currentTime, time + partShift + keyShift);
+      }
       // アクセントは、擦弦楽器では弾き始めの噛みつきで付ける（音の頭だけ強い）。ほかの楽器は音を強くする。
-      const velocity = e.on && e.accent && !bowed ? Math.min(127, Math.round(e.velocity * (1 + ACCENT_VELOCITY * e.accent))) : e.velocity;
+      let velocity = e.on && e.accent && !bowed ? Math.min(127, Math.round(e.velocity * (1 + ACCENT_VELOCITY * e.accent))) : e.velocity;
+      if (e.on && this.humanize > 0) {
+        const beatMul = 1 + this.humanize * 0.08 * (e.beatWeight ?? 0);
+        const randMul = 1 + this.humanize * 0.05 * this.humanizeNoise(e.partIndex, e.time, 200 + e.key);
+        velocity = Math.min(127, Math.max(1, Math.round(velocity * beatMul * randMul)));
+      }
       this.sendNote(e.partIndex, e.key, velocity, e.on, time, e.slurFrom, e.stroke === undefined ? undefined : e.stroke / this.rate, bowed ? e.bite : undefined, e.spiccato);
     }
 

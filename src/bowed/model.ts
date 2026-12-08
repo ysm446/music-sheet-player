@@ -995,6 +995,118 @@ class Voice {
   }
 }
 
+/**
+ * 合奏（アンサンブル）処理。1 本の弦楽出力に、短い時間差（7.8 / 13.4 / 19.6 ms）と
+ * 独立した緩やかなピッチ揺らぎ（±3〜9 セント）、ステレオ広がりを持つ 3 人ぶんの響きを重ね、
+ * オーケストラの弦楽セクションの厚みとシルキーさを作る。
+ */
+const ENSEMBLE_DELAY_MS = [7.8, 13.4, 19.6];
+const ENSEMBLE_DEPTH_MS = [0.65, 0.85, 0.95];
+const ENSEMBLE_RATE_HZ = [0.43, 0.67, 0.91];
+const ENSEMBLE_GAIN_L = [0.48, 0.28, 0.38];
+const ENSEMBLE_GAIN_R = [0.28, 0.48, 0.38];
+const ENSEMBLE_DRY_GAIN = 0.66;
+const ENSEMBLE_WET_CUTOFF = 4800;
+
+class EnsembleSection {
+  private bufL: Float32Array;
+  private bufR: Float32Array;
+  private mask: number;
+  private write = 0;
+  private phases = new Float64Array(3);
+  private steps = new Float64Array(3);
+  private baseDelays = new Float64Array(3);
+  private depths = new Float64Array(3);
+  private lpAlpha: number;
+  private lpL = 0;
+  private lpR = 0;
+  private mix = 0;
+  private mixCoef: number;
+  private enabled = false;
+
+  constructor(sampleRate: number, seed = 0) {
+    let size = 1024;
+    while (size < sampleRate * 0.04) size *= 2;
+    this.bufL = new Float32Array(size);
+    this.bufR = new Float32Array(size);
+    this.mask = size - 1;
+    let s = ((seed >>> 0) ^ 0x517cc1b7) >>> 0 || 1;
+    const rand = (): number => {
+      s ^= s << 13;
+      s ^= s >>> 17;
+      s ^= s << 5;
+      s >>>= 0;
+      return s / 4294967296;
+    };
+    for (let k = 0; k < 3; k++) {
+      this.phases[k] = 2 * Math.PI * rand();
+      this.steps[k] = (2 * Math.PI * ENSEMBLE_RATE_HZ[k] * (0.92 + 0.16 * rand())) / sampleRate;
+      this.baseDelays[k] = (ENSEMBLE_DELAY_MS[k] * sampleRate) / 1000;
+      this.depths[k] = (ENSEMBLE_DEPTH_MS[k] * sampleRate) / 1000;
+    }
+    this.lpAlpha = 1 - Math.exp((-2 * Math.PI * ENSEMBLE_WET_CUTOFF) / sampleRate);
+    this.mixCoef = 1 - Math.exp(-1 / (0.03 * sampleRate));
+  }
+
+  setEnabled(on: boolean): void {
+    this.enabled = on;
+  }
+
+  clear(): void {
+    this.bufL.fill(0);
+    this.bufR.fill(0);
+    this.lpL = 0;
+    this.lpR = 0;
+  }
+
+  process(outL: Float32Array, outR: Float32Array, offset: number, count: number): void {
+    if (!this.enabled && this.mix < 1e-4) {
+      this.mix = 0;
+      return;
+    }
+    const { bufL, bufR, mask, phases, steps, baseDelays, depths, lpAlpha, mixCoef } = this;
+    const target = this.enabled ? 1 : 0;
+    let write = this.write;
+    let lpL = this.lpL;
+    let lpR = this.lpR;
+    let mix = this.mix;
+    for (let i = 0; i < count; i++) {
+      const idx = offset + i;
+      const inL = outL[idx];
+      const inR = outR[idx];
+      bufL[write] = inL;
+      bufR[write] = inR;
+      let wetL = 0;
+      let wetR = 0;
+      for (let k = 0; k < 3; k++) {
+        phases[k] += steps[k];
+        if (phases[k] > 2 * Math.PI) phases[k] -= 2 * Math.PI;
+        const d = baseDelays[k] + depths[k] * Math.sin(phases[k]);
+        const whole = Math.floor(d);
+        const frac = d - whole;
+        const i0 = (write - whole) & mask;
+        const i1 = (write - whole - 1) & mask;
+        const sL = bufL[i0] + (bufL[i1] - bufL[i0]) * frac;
+        const sR = bufR[i0] + (bufR[i1] - bufR[i0]) * frac;
+        wetL += sL * ENSEMBLE_GAIN_L[k];
+        wetR += sR * ENSEMBLE_GAIN_R[k];
+      }
+      write = (write + 1) & mask;
+      lpL += lpAlpha * (wetL - lpL);
+      lpR += lpAlpha * (wetR - lpR);
+      mix += (target - mix) * mixCoef;
+      const ensL = inL * ENSEMBLE_DRY_GAIN + lpL;
+      const ensR = inR * ENSEMBLE_DRY_GAIN + lpR;
+      outL[idx] = inL + (ensL - inL) * mix;
+      outR[idx] = inR + (ensR - inR) * mix;
+    }
+    this.write = write;
+    this.lpL = lpL;
+    this.lpR = lpR;
+    this.mix = mix;
+  }
+}
+
 export class BowedEngine implements InstrumentEngine {
   private instrument: BowedInstrument;
   /** 内部のサンプリング周波数（出力の 2 倍）。 */
@@ -1018,6 +1130,7 @@ export class BowedEngine implements InstrumentEngine {
   private bodyR = new Float32Array(BLOCK * OVERSAMPLE);
   private body: Body;
   private sympathetic?: SympatheticStrings;
+  private ensemble: EnsembleSection;
   private readonly enhanced: boolean;
   private readonly decimation: readonly number[];
   /** 個体シードによる音色・ビブラートのわずかな個体差（0 のときは 1）。 */
@@ -1050,6 +1163,7 @@ export class BowedEngine implements InstrumentEngine {
     this.mask = size - 1;
     for (let i = 0; i < MAX_VOICES; i++) this.voices.push(new Voice(size));
     this.body = new Body(this.fs, this.instrument, bodySeed);
+    this.ensemble = new EnsembleSection(sampleRate, bodySeed);
     this.enhanced = Boolean(this.instrument.enhanced);
     if (bodySeed !== 0) {
       let s = (Math.imul(bodySeed >>> 0, 2246822519) ^ 0x85ebca6b) >>> 0 || 1;
@@ -1089,6 +1203,11 @@ export class BowedEngine implements InstrumentEngine {
   /** ビブラートの深さの倍率（0〜2）。 */
   setVibratoScale(scale: number): void {
     this.vibratoMaster = Math.min(2, Math.max(0, scale));
+  }
+
+  /** 合奏（アンサンブル）のオン／オフ。 */
+  setEnsemble(on: boolean): void {
+    this.ensemble.setEnabled(on);
   }
 
   /** 擦弦楽器にペダルはない。 */
@@ -1298,6 +1417,7 @@ export class BowedEngine implements InstrumentEngine {
     }
     if (part === undefined) {
       this.sympathetic?.clear();
+      this.ensemble.clear();
       this.partBowUp.clear();
       this.partLastOn.clear();
       this.partLastActive.clear();
@@ -1486,6 +1606,7 @@ export class BowedEngine implements InstrumentEngine {
       outL[offset + i] = l * OUTPUT_GAIN;
       outR[offset + i] = r * OUTPUT_GAIN;
     }
+    this.ensemble.process(outL, outR, offset, count);
   }
 
   private renderVoice(v: Voice, count: number): void {
