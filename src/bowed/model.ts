@@ -653,6 +653,15 @@ const ENHANCED_STRING_DISP_A = [-0.16, -0.14, -0.11, -0.09];
 const ENHANCED_HISS_TOP = 5500;
 const ENHANCED_VIBRATO_DIP_LEVEL = 0.2;
 const ENHANCED_VIBRATO_DIP_TIME = 0.12;
+/** 改良版モデルのスピッカート（跳弓）: 着地と離陸を滑らかにし、噛みつき・高域・頭のかすれを抑えて柔らかくする。 */
+const ENHANCED_SPICCATO_CONTACT_RATIO = 1.1;
+const ENHANCED_SPICCATO_CONTACT_MAX = 0.13;
+const ENHANCED_SPICCATO_CURVE = 1.4;
+const ENHANCED_SPICCATO_VEL_INIT = 0.8;
+const ENHANCED_SPICCATO_FORCE_INIT = 0.88;
+const ENHANCED_SPICCATO_BITE_SCALE = 0.25;
+const ENHANCED_SPICCATO_TONE_SCALE = 0.84;
+const ENHANCED_SPICCATO_HISS_ATTACK = 2.2;
 
 /** 鍵ごとの弦の設定。 */
 export interface StringParams {
@@ -1044,14 +1053,23 @@ export class BowedEngine implements InstrumentEngine {
     voice.contactStep = 0;
     if (spiccato) {
       // 着地した時点で弓は横に動いている。押し込みと跳ね返りの間だけ弦に力を伝える。
-      const contact = Math.max(0.001, Math.min(0.075, (duration ?? 0.1) * 0.65));
-      voice.contactStep = 1 / (contact * this.fs);
-      voice.bowVel = voice.baseVel;
-      voice.force = voice.baseForce;
+      if (this.enhanced) {
+        const contact = Math.max(0.001, Math.min(ENHANCED_SPICCATO_CONTACT_MAX, (duration ?? 0.1) * ENHANCED_SPICCATO_CONTACT_RATIO));
+        voice.contactStep = 1 / (contact * this.fs);
+        voice.bowVel = voice.baseVel * ENHANCED_SPICCATO_VEL_INIT;
+        voice.force = voice.baseForce * ENHANCED_SPICCATO_FORCE_INIT;
+        cutoff *= ENHANCED_SPICCATO_TONE_SCALE;
+      } else {
+        const contact = Math.max(0.001, Math.min(0.075, (duration ?? 0.1) * 0.65));
+        voice.contactStep = 1 / (contact * this.fs);
+        voice.bowVel = voice.baseVel;
+        voice.force = voice.baseForce;
+      }
       voice.accentHold = 0;
       voice.accent = 1;
     }
-    voice.bite = Math.min(1, Math.max(0, bite)) * interp(key, BITE_BY_KEY);
+    const biteScale = this.enhanced && spiccato ? ENHANCED_SPICCATO_BITE_SCALE : 1;
+    voice.bite = Math.min(1, Math.max(0, bite)) * interp(key, BITE_BY_KEY) * biteScale;
     voice.biteAge = 0;
     // 弱い音ほど、弓をゆっくり動かし始める。
     let attack = interp(velocity, [[20, 0.07], [127, 0.025]]) * interp(key, ATTACK_BY_KEY) * (1 - BITE_ATTACK * voice.bite);
@@ -1372,8 +1390,9 @@ export class BowedEngine implements InstrumentEngine {
     const hissCoef = 1 - Math.exp((-2 * Math.PI * HISS_CUTOFF * this.instrument.toneScale) / fs);
     const hissTopCoef = enhanced ? 1 - Math.exp((-2 * Math.PI * ENHANCED_HISS_TOP * this.instrument.toneScale) / fs) : 1;
     // 弾き始めのかすれ。ひと弓の始まりからの時間で決める（スラーの途中の音は、ひと弓の続きなので強めない）。
+    const hissAttack = enhanced && v.contactStep > 0 ? ENHANCED_SPICCATO_HISS_ATTACK : HISS_ATTACK;
     const hissLevel =
-      HISS_LEVEL * this.instrument.bowHiss * v.hissScale * (1 + (HISS_ATTACK - 1) * Math.exp(-v.strokeAge / (HISS_ATTACK_TIME * fs)) + BITE_HISS * biting);
+      HISS_LEVEL * this.instrument.bowHiss * v.hissScale * (1 + (hissAttack - 1) * Math.exp(-v.strokeAge / (HISS_ATTACK_TIME * fs)) + BITE_HISS * biting);
     let fade = v.kill > 0 ? v.kill : 1;
     let accent = v.accent;
     const accentFall = 1 - Math.exp(-1 / (REBOW_FALL * fs));
@@ -1442,7 +1461,11 @@ export class BowedEngine implements InstrumentEngine {
       const wasStuck = stuck;
       let contact = 1;
       if (v.contactStep > 0) {
-        contact = 4 * v.contactPhase * (1 - v.contactPhase);
+        if (enhanced) {
+          contact = Math.sin(Math.PI * v.contactPhase) ** ENHANCED_SPICCATO_CURVE;
+        } else {
+          contact = 4 * v.contactPhase * (1 - v.contactPhase);
+        }
         v.contactPhase = Math.min(1, v.contactPhase + v.contactStep);
       }
       const pressure = force * contact;
