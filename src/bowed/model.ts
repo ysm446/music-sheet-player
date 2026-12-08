@@ -96,14 +96,17 @@ const DRIFT_FORCE = 0.06;
 const DRIFT_VIBRATO_DEPTH = 0.15;
 const DRIFT_VIBRATO_RATE = 0.04;
 
-/** ひと弓の中の位置 t（秒）での、弓の速さの倍率。duration はひと弓の長さ（秒。0 は不明）。 */
-export function strokeShape(t: number, duration: number): number {
+/** ひと弓の中の位置 t（秒）での、弓の速さの倍率。duration はひと弓の長さ（秒。0 は不明）。bowUp が true なら上げ弓（後半寄りの山）。 */
+export function strokeShape(t: number, duration: number, bowUp?: boolean): number {
   if (!(duration >= SHAPE_MIN)) return 1;
   const depth = SHAPE_DEPTH * Math.min(1, (duration - SHAPE_MIN) / (SHAPE_FULL - SHAPE_MIN));
-  const peak = Math.min(SHAPE_PEAK_MAX, Math.max(SHAPE_PEAK_MIN, SHAPE_PEAK * duration));
-  if (t < peak) return 1 - 0.4 * depth + 1.4 * depth * (0.5 - 0.5 * Math.cos((Math.PI * t) / peak));
+  const peakRatio = bowUp === undefined ? SHAPE_PEAK : bowUp ? 0.55 : 0.32;
+  const peak = Math.min(SHAPE_PEAK_MAX, Math.max(SHAPE_PEAK_MIN, peakRatio * duration));
+  const startDrop = bowUp === undefined ? 0.4 : bowUp ? 0.75 : 0.15;
+  const endDrop = bowUp === undefined ? 1.2 : bowUp ? 0.85 : 1.4;
+  if (t < peak) return 1 - startDrop * depth + (1 + startDrop) * depth * (0.5 - 0.5 * Math.cos((Math.PI * t) / peak));
   const x = Math.min(1, (t - peak) / (duration - peak));
-  return 1 + depth - 2.2 * depth * (0.5 - 0.5 * Math.cos(Math.PI * x));
+  return 1 + depth - (1 + endDrop) * depth * (0.5 - 0.5 * Math.cos(Math.PI * x));
 }
 
 /**
@@ -249,6 +252,22 @@ export const BOWED_INSTRUMENTS = {
     bowLength: 0.55,
     outGain: [[48, 1.6], [54, 1.3], [57, 1], [96, 1]],
   },
+  viola2: {
+    bodyScaleLow: 0.82,
+    bodyScaleHigh: 0.9,
+    bodyDetail: 1,
+    toneScale: 0.85,
+    bowHiss: 1,
+    vibratoRate: 5.4,
+    vibratoDepth: 0.0055,
+    vibratoDelay: 0.22,
+    lowestOpen: 48,
+    openStrings: [48, 55, 62, 69],
+    fingerSpan: 7,
+    bowLength: 0.55,
+    outGain: [[48, 1.82], [54, 1.5], [57, 1.18], [96, 1.25]],
+    enhanced: true,
+  },
   cello: {
     bodyScaleLow: 0.38,
     bodyScaleHigh: 0.6,
@@ -263,6 +282,22 @@ export const BOWED_INSTRUMENTS = {
     fingerSpan: 4,
     bowLength: 0.5,
     outGain: [[36, 2.2], [45, 1.6], [51, 1], [84, 1]],
+  },
+  cello2: {
+    bodyScaleLow: 0.38,
+    bodyScaleHigh: 0.6,
+    bodyDetail: 1,
+    toneScale: 0.6,
+    bowHiss: 1,
+    vibratoRate: 5.0,
+    vibratoDepth: 0.005,
+    vibratoDelay: 0.25,
+    lowestOpen: 36,
+    openStrings: [36, 43, 50, 57],
+    fingerSpan: 4,
+    bowLength: 0.5,
+    outGain: [[36, 2.45], [45, 1.82], [51, 1.18], [84, 1.25]],
+    enhanced: true,
   },
   contrabass: {
     bodyScaleLow: 0.22,
@@ -279,6 +314,22 @@ export const BOWED_INSTRUMENTS = {
     fingerSpan: 2,
     bowLength: 0.45,
     outGain: [[24, 2.8], [34, 2.2], [42, 1.7], [50, 1.1], [56, 1], [72, 1]],
+  },
+  contrabass2: {
+    bodyScaleLow: 0.22,
+    bodyScaleHigh: 0.45,
+    bodyDetail: 1,
+    toneScale: 0.45,
+    bowHiss: 1,
+    vibratoRate: 4.6,
+    vibratoDepth: 0.0035,
+    vibratoDelay: 0.3,
+    lowestOpen: 28,
+    openStrings: [28, 33, 38, 43],
+    fingerSpan: 2,
+    bowLength: 0.45,
+    outGain: [[24, 3.4], [34, 2.7], [42, 2.15], [50, 1.4], [56, 1.3], [72, 1.35]],
+    enhanced: true,
   },
 } as const satisfies Record<string, BowedInstrument>;
 
@@ -389,10 +440,13 @@ class Body {
 
   constructor(fs: number, instrument: BowedInstrument) {
     this.enhanced = Boolean(instrument.enhanced);
-    this.cutoffP = this.enhanced ? Math.exp((-2 * Math.PI * ENHANCED_BODY_CUTOFF) / fs) : 0;
+    // 大きい楽器ほど駒のカットオフを低く、木箱の拡散遅延を長くする（バイオリンは倍率 1）。
+    const bodyCutoff = ENHANCED_BODY_CUTOFF * instrument.bodyScaleHigh;
+    this.cutoffP = this.enhanced ? Math.exp((-2 * Math.PI * bodyCutoff) / fs) : 0;
     if (this.enhanced) {
-      this.diffuseL = ENHANCED_DIFFUSE_MS_L.map((ms) => new ShortAllpass(Math.round((ms * fs) / 1000)));
-      this.diffuseR = ENHANCED_DIFFUSE_MS_R.map((ms) => new ShortAllpass(Math.round((ms * fs) / 1000)));
+      const diffuseScale = Math.min(2.4, 1 / Math.sqrt(instrument.bodyScaleLow));
+      this.diffuseL = ENHANCED_DIFFUSE_MS_L.map((ms) => new ShortAllpass(Math.round((ms * diffuseScale * fs) / 1000)));
+      this.diffuseR = ENHANCED_DIFFUSE_MS_R.map((ms) => new ShortAllpass(Math.round((ms * diffuseScale * fs) / 1000)));
     }
     const detail = instrument.bodyDetail;
     const fineCount = detail > 0 ? Math.ceil(Math.log2(FINE_RANGE[1] / FINE_RANGE[0]) * FINE_PER_OCTAVE) : 0;
@@ -568,7 +622,7 @@ class SympatheticStrings {
   private dampedGain: Float64Array;
   private lossState: Float64Array;
 
-  constructor(fs: number, openStrings: readonly number[]) {
+  constructor(fs: number, openStrings: readonly number[], toneScale: number) {
     const n = openStrings.length;
     this.lines = [];
     this.masks = [];
@@ -578,10 +632,12 @@ class SympatheticStrings {
     this.openGain = new Float64Array(n);
     this.dampedGain = new Float64Array(n);
     this.lossState = new Float64Array(n);
+    const sympCutoff = SYMPATHETIC_CUTOFF * toneScale;
+    const sympT60 = Math.min(3.2, SYMPATHETIC_T60 / Math.sqrt(toneScale));
     for (let i = 0; i < n; i++) {
       const f0 = 440 * 2 ** ((openStrings[i] - 69) / 12);
       const w = (2 * Math.PI * f0) / fs;
-      const p = Math.exp((-2 * Math.PI * SYMPATHETIC_CUTOFF) / fs);
+      const p = Math.exp((-2 * Math.PI * sympCutoff) / fs);
       const delay = fs / f0 - lowpassDelay(p, w);
       let size = 64;
       while (size < delay + 4) size *= 2;
@@ -590,7 +646,7 @@ class SympatheticStrings {
       this.delays[i] = delay;
       this.lossP[i] = p;
       const lg = lowpassGain(p, w);
-      this.openGain[i] = Math.min(0.9985, 10 ** (-3 / (SYMPATHETIC_T60 * f0)) / lg);
+      this.openGain[i] = Math.min(0.9985, 10 ** (-3 / (sympT60 * f0)) / lg);
       this.dampedGain[i] = Math.min(0.95, 10 ** (-3 / (SYMPATHETIC_DAMPED_T60 * f0)) / lg);
     }
   }
@@ -662,6 +718,21 @@ const ENHANCED_SPICCATO_FORCE_INIT = 0.88;
 const ENHANCED_SPICCATO_BITE_SCALE = 0.25;
 const ENHANCED_SPICCATO_TONE_SCALE = 0.84;
 const ENHANCED_SPICCATO_HISS_ATTACK = 2.2;
+/**
+ * 改良版モデルのダウンボウ／アップボウ（下げ弓・上げ弓）の交互ニュアンス。
+ * 同じ時刻の和音（CHORD_WINDOW 秒以内）とスラーの途中は同じ向きを保ち、
+ * 長い休符（RESET_GAP 秒以上）のあとはダウンボウに戻す。
+ */
+const ENHANCED_BOW_CHORD_WINDOW = 0.02;
+const ENHANCED_BOW_RESET_GAP = 0.45;
+const ENHANCED_DOWN_VEL = 1.015;
+const ENHANCED_UP_VEL = 0.945;
+const ENHANCED_DOWN_TONE = 1.04;
+const ENHANCED_UP_TONE = 0.95;
+const ENHANCED_DOWN_ATTACK = 0.9;
+const ENHANCED_UP_ATTACK = 1.12;
+const ENHANCED_DOWN_HISS = 1.1;
+const ENHANCED_UP_HISS = 0.88;
 
 /** 鍵ごとの弦の設定。 */
 export interface StringParams {
@@ -696,7 +767,9 @@ export function computeStringParams(key: number, fs: number, instrument: BowedIn
     let s = 0;
     while (s + 1 < open.length && open[s + 1] <= key) s++;
     const idx = Math.min(s, ENHANCED_STRING_LOSS_SCALE.length - 1);
-    cutoff *= ENHANCED_STRING_LOSS_SCALE[idx];
+    // 低い音域（チェロ・コントラバス）では弦の損失遮断を下げすぎない（音程の下がりや発音遅延を防ぐ）。
+    const lowDamp = interp(key, [[36, 0.3], [55, 1]]);
+    cutoff *= 1 + (ENHANCED_STRING_LOSS_SCALE[idx] - 1) * lowDamp;
     stringToneScale = ENHANCED_STRING_TONE_SCALE[idx];
     // 高音域は遅延の余裕を保つため分散係数を緩める。
     dispA = ENHANCED_STRING_DISP_A[idx] * interp(key, [[84, 1], [100, 0.25]]);
@@ -861,9 +934,10 @@ class Voice {
   /** 弓の毛が擦れる音: 乱数の状態（弓の揺らぎの乱数とは別に持つ）と、低い成分を除くフィルターの状態。 */
   hissSeed = 1;
   hissLow = 0;
-  /** 改良版モデル用: 弓の擦れ音の上限ローパス状態と、スラー移動直後のビブラート減衰。 */
+  /** 改良版モデル用: 弓の擦れ音の上限ローパス状態、スラー移動直後のビブラート減衰、上げ弓フラグ。 */
   hissBand = 0;
   vibratoDip = 1;
+  bowUp = false;
   quiet = 0;
   /** 表示用: 発音から数えた振動の周期数と、次に弦の形を取り出す周期数。 */
   visualPhase = 0;
@@ -897,6 +971,7 @@ class Voice {
     this.hissLow = 0;
     this.hissBand = 0;
     this.vibratoDip = 1;
+    this.bowUp = false;
     this.quiet = 0;
     this.visualPhase = 0;
     this.visualNext = 0;
@@ -913,6 +988,11 @@ export class BowedEngine implements InstrumentEngine {
   private partGain = new Map<number, number>();
   private mask: number;
   private clock = 0;
+  /** 内部サンプリング周波数での経過サンプル数（改良版の弓順・休符判定に使う）。 */
+  private sampleClock = 0;
+  private partBowUp = new Map<number, boolean>();
+  private partLastOn = new Map<number, number>();
+  private partLastActive = new Map<number, number>();
   private forceCoef: number;
   private releaseCoef: number;
 
@@ -950,7 +1030,7 @@ export class BowedEngine implements InstrumentEngine {
     for (let i = 0; i < MAX_VOICES; i++) this.voices.push(new Voice(size));
     this.body = new Body(this.fs, this.instrument);
     this.enhanced = Boolean(this.instrument.enhanced);
-    if (this.enhanced) this.sympathetic = new SympatheticStrings(this.fs, this.instrument.openStrings);
+    if (this.enhanced) this.sympathetic = new SympatheticStrings(this.fs, this.instrument.openStrings, this.instrument.toneScale);
     this.decimation = this.enhanced ? DECIMATION_ENHANCED : DECIMATION;
     this.historyL = new Float64Array(this.decimation.length);
     this.historyR = new Float64Array(this.decimation.length);
@@ -1014,12 +1094,36 @@ export class BowedEngine implements InstrumentEngine {
     }
     voice.sp = sp;
     voice.position = position;
-    // その強さのふだんの位置より駒に寄せて弾く音は、明るくする。改良版は弦ごとの音色差も掛ける。
+    // 改良版: ダウンボウ（下げ弓）／アップボウ（上げ弓）の交互ニュアンスを決める。
+    let bowUp = false;
+    if (this.enhanced) {
+      const prevBowUp = this.partBowUp.get(part) ?? false;
+      const lastOn = this.partLastOn.get(part);
+      const lastActive = this.partLastActive.get(part);
+      const sinceOn = lastOn === undefined ? Infinity : (this.sampleClock - lastOn) / this.fs;
+      const sinceActive = lastActive === undefined ? Infinity : (this.sampleClock - lastActive) / this.fs;
+      if (previous) {
+        bowUp = previous.bowUp;
+      } else if (sinceOn <= ENHANCED_BOW_CHORD_WINDOW) {
+        bowUp = prevBowUp;
+      } else if (sinceActive >= ENHANCED_BOW_RESET_GAP) {
+        bowUp = false;
+      } else {
+        bowUp = !prevBowUp;
+      }
+      this.partBowUp.set(part, bowUp);
+      this.partLastOn.set(part, this.sampleClock);
+      this.partLastActive.set(part, this.sampleClock);
+    }
+    voice.bowUp = bowUp;
+    // その強さのふだんの位置より駒に寄せて弾く音は、明るくする。改良版は弦ごとの音色差と弓の向きも掛ける。
+    const bowTone = this.enhanced ? (bowUp ? ENHANCED_UP_TONE : ENHANCED_DOWN_TONE) : 1;
     let cutoff =
       toneCutoff(velocity, sp.f0, this.instrument.toneScale) *
       sp.stringToneScale *
+      bowTone *
       Math.max(1, usualBowPosition(velocity, key) / position) ** TONE_BY_POSITION;
-    voice.hissScale = (position / BOW_POSITION) ** HISS_BY_POSITION;
+    voice.hissScale = (position / BOW_POSITION) ** HISS_BY_POSITION * (this.enhanced ? (bowUp ? ENHANCED_UP_HISS : ENHANCED_DOWN_HISS) : 1);
     voice.released = false;
     voice.kill = 0;
     voice.quiet = 0;
@@ -1045,8 +1149,9 @@ export class BowedEngine implements InstrumentEngine {
     }
     voice.age = this.clock++;
     // 駒に寄せるほど弓を遅くする（弦の振幅は変わらない）。基準の位置より駒に寄せたぶんは、圧力を上げる。
-    voice.baseVel = (bowVelocity(velocity) * position) / BOW_POSITION;
-    voice.baseForce = (bowForce(velocity, key) - BOW_FORCE_OFFSET) * Math.max(1, BOW_POSITION / position) ** FORCE_BY_POSITION + BOW_FORCE_OFFSET;
+    const bowVelScale = this.enhanced ? (bowUp ? ENHANCED_UP_VEL : ENHANCED_DOWN_VEL) : 1;
+    voice.baseVel = ((bowVelocity(velocity) * position) / BOW_POSITION) * bowVelScale;
+    voice.baseForce = (bowForce(velocity, key) - BOW_FORCE_OFFSET) * Math.max(1, BOW_POSITION / position) ** FORCE_BY_POSITION * bowVelScale + BOW_FORCE_OFFSET;
     voice.bowVelTarget = voice.baseVel;
     voice.forceTarget = voice.baseForce;
     voice.contactPhase = 0;
@@ -1071,8 +1176,9 @@ export class BowedEngine implements InstrumentEngine {
     const biteScale = this.enhanced && spiccato ? ENHANCED_SPICCATO_BITE_SCALE : 1;
     voice.bite = Math.min(1, Math.max(0, bite)) * interp(key, BITE_BY_KEY) * biteScale;
     voice.biteAge = 0;
-    // 弱い音ほど、弓をゆっくり動かし始める。
-    let attack = interp(velocity, [[20, 0.07], [127, 0.025]]) * interp(key, ATTACK_BY_KEY) * (1 - BITE_ATTACK * voice.bite);
+    // 弱い音ほど、弓をゆっくり動かし始める。改良版は下げ弓を少し速く、上げ弓を少し柔らかくする。
+    const bowAttackScale = this.enhanced ? (bowUp ? ENHANCED_UP_ATTACK : ENHANCED_DOWN_ATTACK) : 1;
+    let attack = interp(velocity, [[20, 0.07], [127, 0.025]]) * interp(key, ATTACK_BY_KEY) * (1 - BITE_ATTACK * voice.bite) * bowAttackScale;
     if (this.perPlayer) {
       // パートごとの調弦は固定し、各運弓には小さな差だけを加える。
       // スケジューラの時刻は共有するので、速い連打やスラーの境目もずれない。
@@ -1148,7 +1254,16 @@ export class BowedEngine implements InstrumentEngine {
     for (const v of this.voices) {
       if (v.active && v.kill === 0 && (part === undefined || v.part === part)) v.kill = 1;
     }
-    if (part === undefined) this.sympathetic?.clear();
+    if (part === undefined) {
+      this.sympathetic?.clear();
+      this.partBowUp.clear();
+      this.partLastOn.clear();
+      this.partLastActive.clear();
+    } else {
+      this.partBowUp.delete(part);
+      this.partLastOn.delete(part);
+      this.partLastActive.delete(part);
+    }
   }
 
   visualize(part: number | null): void {
@@ -1280,6 +1395,7 @@ export class BowedEngine implements InstrumentEngine {
 
   private processBlock(outL: Float32Array, outR: Float32Array, offset: number, count: number): void {
     const inner = count * OVERSAMPLE;
+    this.sampleClock += inner;
     const { bus, sympBus, bodyL, bodyR, historyL, historyR, decimation } = this;
     // 鳴っている音がなく、胴や開放弦の響きも消えたあとは計算を省く。
     const idleLimit = this.sympathetic ? this.fs * 3 : this.fs;
@@ -1296,6 +1412,7 @@ export class BowedEngine implements InstrumentEngine {
     let activeStrings = 0;
     for (const v of this.voices) {
       if (v.active) {
+        if (this.enhanced && !v.released) this.partLastActive.set(v.part, this.sampleClock);
         if (this.sympathetic && !v.released) activeStrings |= 1 << this.stringOf(v.key);
         this.renderVoice(v, inner);
       }
@@ -1341,7 +1458,7 @@ export class BowedEngine implements InstrumentEngine {
     const drift = (target: number): number =>
       0.6 * Math.sin(v.driftStep[0] * v.strokeAge + v.driftPhase[2 * target]) +
       0.4 * Math.sin(v.driftStep[1] * v.strokeAge + v.driftPhase[2 * target + 1]);
-    const shape = strokeShape(v.strokeAge / fs, v.stroke / fs) * (1 + DRIFT_BOW * drift(0));
+    const shape = strokeShape(v.strokeAge / fs, v.stroke / fs, this.enhanced ? v.bowUp : undefined) * (1 + DRIFT_BOW * drift(0));
     // 弾き始めの噛みつき（0 → なし）。
     const biting = v.bite > 0 ? v.bite * Math.exp(-v.biteAge / (BITE_TIME * fs)) : 0;
     const drive = Math.min(shape * (1 + BITE_DEPTH * biting), Math.max(shape, BITE_MAX_VELOCITY / v.baseVel));

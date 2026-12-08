@@ -232,12 +232,17 @@ function updateButtons(): void {
 
 const ENGINE_LABELS: Record<Engine, string> = {
   piano: "ピアノ（物理モデル）",
+  piano2: "ピアノ（改良版）",
   violin: "バイオリン（物理モデル）",
   violin2: "バイオリン（改良版）",
   viola: "ビオラ（物理モデル）",
+  viola2: "ビオラ（改良版）",
   cello: "チェロ（物理モデル）",
+  cello2: "チェロ（改良版）",
   contrabass: "コントラバス（物理モデル）",
+  contrabass2: "コントラバス（改良版）",
   harpsichord: "チェンバロ（物理モデル）",
+  harpsichord2: "チェンバロ（改良版）",
   flute: "フルート（物理モデル）",
 };
 

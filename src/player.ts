@@ -9,12 +9,17 @@ import { Acoustics, type Effect } from "./acoustics";
 /** 物理モデル音源の種類と、その AudioWorklet。 */
 const MODELS = {
   piano: { url: pianoProcessorUrl, processor: "piano-processor" },
+  piano2: { url: pianoProcessorUrl, processor: "piano2-processor" },
   violin: { url: bowedProcessorUrl, processor: "violin-processor" },
   violin2: { url: bowedProcessorUrl, processor: "violin2-processor" },
   viola: { url: bowedProcessorUrl, processor: "viola-processor" },
+  viola2: { url: bowedProcessorUrl, processor: "viola2-processor" },
   cello: { url: bowedProcessorUrl, processor: "cello-processor" },
+  cello2: { url: bowedProcessorUrl, processor: "cello2-processor" },
   contrabass: { url: bowedProcessorUrl, processor: "contrabass-processor" },
+  contrabass2: { url: bowedProcessorUrl, processor: "contrabass2-processor" },
   harpsichord: { url: harpsichordProcessorUrl, processor: "harpsichord-processor" },
+  harpsichord2: { url: harpsichordProcessorUrl, processor: "harpsichord2-processor" },
   flute: { url: fluteProcessorUrl, processor: "flute-processor" },
 } as const;
 /** パートを鳴らす音源（物理モデルの楽器）。 */

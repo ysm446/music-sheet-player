@@ -55,6 +55,19 @@ const OUTPUT_GAIN = 0.0098;
 const DRY_GAIN = 0.75;
 const WET_GAIN = 0.09;
 const KNOCK_GAIN = 0.05;
+/** 改良版ピアノ（piano2）の設定: 響板の比率を増やし、フェルトのヒステリシス・ストレッチ調律・高音常時共鳴を有効にする。 */
+const ENHANCED_DRY_GAIN = 0.60;
+const ENHANCED_WET_GAIN = 0.16;
+const ENHANCED_KNOCK_GAIN = 0.085;
+const ENHANCED_HAMMER_HYSTERESIS = 0.04;
+const ENHANCED_OUTPUT_SCALE = 0.85;
+const ENHANCED_STRIKE_BY_KEY: Points = [[21, 0.13], [60, 0.12], [84, 0.095], [108, 0.075]];
+/** 合奏でも中音域が濁らない控えめなストレッチ・チューニング（セント）。 */
+const ENHANCED_STRETCH_CENTS: Points = [[21, -18], [36, -6], [48, -1.5], [60, 0], [72, 0], [84, 2.5], [96, 12], [108, 22]];
+/** 改良版ピアノの非ダンパー高音弦（F#6〜F#7）の常時共鳴。 */
+const UNDAMPED_RES_LOW = 90;
+const UNDAMPED_RES_HIGH = 102;
+const UNDAMPED_RES_COUPLING = 0.008;
 
 /** ペダルで共鳴する弦の範囲。弾いた音の倍音と重なりやすい低〜中音域に置く。 */
 const RESONANCE_LOW_KEY = 24;
@@ -126,6 +139,11 @@ export interface KeyParams {
   coupling: number;
   /** 離鍵後に 1 周ごとに掛ける減衰。1 ならダンパーなし。 */
   damperGain: number;
+  /** 改良版用: 離鍵時（フェルト接触中）の 1 次ローパス損失係数（高域から先に消える）。 */
+  damperLossA: number;
+  damperLossB0: number;
+  /** 弦長に対する打弦点の位置（アグラフ側から）。 */
+  strikePosition: number;
   /** 打弦点による櫛形フィルターの遅延（サンプル）。 */
   strikeDelay: number;
   outGain: number;
@@ -208,10 +226,12 @@ function keyNoise(key: number, salt: number): number {
   return x - Math.floor(x);
 }
 
-export function computeKeyParams(key: number, fs: number): KeyParams {
+export function computeKeyParams(key: number, fs: number, enhanced = false): KeyParams {
   const k = Math.min(HIGH_KEY, Math.max(LOW_KEY, key));
-  const f0 = 440 * 2 ** ((key - 69) / 12);
+  const stretch = enhanced ? interp(k, ENHANCED_STRETCH_CENTS) : 0;
+  const f0 = 440 * 2 ** ((key - 69 + stretch / 100) / 12);
   const strings = k < 32 ? 1 : k < 44 ? 2 : 3;
+  const strikePosition = enhanced ? interp(k, ENHANCED_STRIKE_BY_KEY) : STRIKE_POSITION;
 
   // 弦とハンマーの値は Chaigne & Askenfelt (1994) の C2 / C4 / C7 の実測値を補間したもの。
   // ただし高音のハンマー質量は実測より軽くしている。このモデル（損失のない理想弦との相互作用）では、
@@ -313,6 +333,8 @@ export function computeKeyParams(key: number, fs: number): KeyParams {
 
   const damperTime = interp(k, [[21, 0.6], [60, 0.25], [89, 0.15]]);
   const damperGain = k >= FIRST_UNDAMPED_KEY ? 1 : 10 ** (-3 / (damperTime * f0));
+  const damperLossA = damperGain < 1 ? Math.max(-0.85, lossA - 0.35) : lossA;
+  const damperLossB0 = damperGain < 1 ? damperGain * (1 + damperLossA) : lossB0;
 
   const pan = (((k - 64.5) / 87) * 0.5 + 0.5) * (Math.PI / 2);
   return {
@@ -333,7 +355,10 @@ export function computeKeyParams(key: number, fs: number): KeyParams {
     lossA,
     coupling,
     damperGain,
-    strikeDelay: Math.max(1, Math.round((STRIKE_POSITION * fs) / f0)),
+    damperLossA,
+    damperLossB0,
+    strikePosition,
+    strikeDelay: Math.max(1, Math.round((strikePosition * fs) / f0)),
     // 駒に伝わる力は 弦の速度波 × インピーダンス。
     outGain: impedance * interp(k, OUT_GAIN_TILT) * STRING_COUNT_GAIN[strings - 1],
     panL: Math.cos(pan),
@@ -376,12 +401,13 @@ export function simulateHammer(
   fs: number,
   scratch: HammerScratch,
   out: Float32Array,
+  enhanced = false,
 ): number {
   const os = HAMMER_OVERSAMPLE;
   const dt = 1 / (fs * os);
   const period = (fs * os) / kp.f0;
-  const n1 = Math.min(scratch.left.length, Math.max(1, Math.round(STRIKE_POSITION * period)));
-  const n2 = Math.min(scratch.right.length, Math.max(1, Math.round((1 - STRIKE_POSITION) * period)));
+  const n1 = Math.min(scratch.left.length, Math.max(1, Math.round(kp.strikePosition * period)));
+  const n2 = Math.min(scratch.right.length, Math.max(1, Math.round((1 - kp.strikePosition) * period)));
   const left = scratch.left;
   const right = scratch.right;
   left.fill(0, 0, n1);
@@ -396,6 +422,7 @@ export function simulateHammer(
   let hammerPos = 0;
   let hammerVel = speed;
   let stringPos = 0;
+  let stringVel = 0;
   let i1 = 0;
   let i2 = 0;
   let touched = false;
@@ -405,7 +432,13 @@ export function simulateHammer(
     let done = false;
     for (let s = 0; s < os; s++) {
       const compression = hammerPos - stringPos;
-      const force = compression > 0 ? stiffness * compression ** exponent : 0;
+      let force = 0;
+      if (compression > 0) {
+        const hyst = enhanced
+          ? Math.max(0.4, Math.min(1.6, 1 + ENHANCED_HAMMER_HYSTERESIS * (hammerVel - stringVel)))
+          : 1;
+        force = stiffness * compression ** exponent * hyst;
+      }
       if (force > 0) touched = true;
       else if (touched && hammerVel < 0) done = true;
       // 両端で反転して戻ってきた波と、いま加えた力による波の和が、打弦点の速度になる。
@@ -416,7 +449,8 @@ export function simulateHammer(
       right[i2] = fromLeft + injected;
       if (++i1 >= n1) i1 = 0;
       if (++i2 >= n2) i2 = 0;
-      stringPos += (fromLeft + fromRight + injected) * dt;
+      stringVel = fromLeft + fromRight + injected;
+      stringPos += stringVel * dt;
       hammerVel -= force * invMass * dt;
       hammerPos += hammerVel * dt;
       acc += force;
@@ -552,10 +586,18 @@ class Resonance {
   private lossState: Float64Array;
   private inGain: Float64Array;
   private damperGain: Float64Array;
+  private undamped: Uint8Array;
   private quiet = true;
+  private readonly hasUndamped: boolean;
 
-  constructor(fs: number) {
-    const count = RESONANCE_HIGH_KEY - RESONANCE_LOW_KEY + 1;
+  constructor(fs: number, enhanced = false) {
+    const keys: number[] = [];
+    for (let k = RESONANCE_LOW_KEY; k <= RESONANCE_HIGH_KEY; k++) keys.push(k);
+    if (enhanced) {
+      for (let k = UNDAMPED_RES_LOW; k <= UNDAMPED_RES_HIGH; k++) keys.push(k);
+    }
+    this.hasUndamped = enhanced;
+    const count = keys.length;
     this.pos = new Int32Array(count);
     this.tuneCoef = new Float64Array(count);
     this.tuneState = new Float64Array(count);
@@ -564,35 +606,43 @@ class Resonance {
     this.lossState = new Float64Array(count);
     this.inGain = new Float64Array(count);
     this.damperGain = new Float64Array(count);
+    this.undamped = new Uint8Array(count);
     for (let i = 0; i < count; i++) {
-      const key = RESONANCE_LOW_KEY + i;
-      const f = 440 * 2 ** ((key - 69) / 12);
+      const key = keys[i];
+      const isUndamped = key >= FIRST_UNDAMPED_KEY;
+      this.undamped[i] = isUndamped ? 1 : 0;
+      const stretch = enhanced ? interp(key, ENHANCED_STRETCH_CENTS) : 0;
+      const f = 440 * 2 ** ((key - 69 + stretch / 100) / 12);
       const w = (2 * Math.PI * f) / fs;
-      const a = -0.25;
-      const t60 = interp(key, [[RESONANCE_LOW_KEY, 5], [RESONANCE_HIGH_KEY, 2]]);
+      const a = isUndamped ? -0.15 : -0.25;
+      const t60 = isUndamped ? 0.9 : interp(key, [[RESONANCE_LOW_KEY, 5], [RESONANCE_HIGH_KEY, 2]]);
       const gain = 10 ** (-3 / (t60 * f));
       const tuning = tuneString(f, fs, 0, 0, a) ?? { delay: 2, coef: 0 };
       this.buffers.push(new Float32Array(tuning.delay));
       this.tuneCoef[i] = tuning.coef;
       this.lossA[i] = a;
       this.lossB0[i] = Math.min(0.9999 * (1 + a), gain * Math.sqrt(1 + 2 * a * Math.cos(w) + a * a));
-      this.inGain[i] = RESONANCE_COUPLING / f;
-      this.damperGain[i] = 10 ** (-3 / (0.25 * f));
+      this.inGain[i] = (isUndamped ? UNDAMPED_RES_COUPLING : RESONANCE_COUPLING) / f;
+      this.damperGain[i] = isUndamped ? 1 : 10 ** (-3 / (0.25 * f));
     }
   }
 
   /** input（駒の振動）で弦を鳴らし、出力を out に足す。open はペダルを踏んでいるかどうか。 */
-  process(input: Float32Array, out: Float32Array, count: number, open: boolean): void {
-    if (!open && this.quiet) return;
+  process(input: Float32Array, out: Float32Array, count: number, open: boolean, activeInput = true): void {
+    if (!open && !this.hasUndamped && this.quiet) return;
+    if (!open && !activeInput && this.quiet) return;
     let peak = 0;
     for (let s = 0; s < this.buffers.length; s++) {
+      const alwaysOpen = this.undamped[s] === 1;
+      if (!open && !alwaysOpen && this.quiet) continue;
       const buffer = this.buffers[s];
       const length = buffer.length;
       const c = this.tuneCoef[s];
       const b0 = this.lossB0[s];
       const a = this.lossA[s];
-      const feedback = open ? 1 : this.damperGain[s];
-      const inGain = open ? this.inGain[s] : 0;
+      const isOpen = open || alwaysOpen;
+      const feedback = isOpen ? 1 : this.damperGain[s];
+      const inGain = isOpen ? this.inGain[s] : 0;
       let pos = this.pos[s];
       let tune = this.tuneState[s];
       let loss = this.lossState[s];
@@ -616,8 +666,57 @@ class Resonance {
   }
 }
 
+/** 改良版ピアノ用: 響板の温かみと芯を付けるステレオ 2 次ピーキングフィルター。 */
+class StereoPeak {
+  private readonly b0: number;
+  private readonly b1: number;
+  private readonly b2: number;
+  private readonly a1: number;
+  private readonly a2: number;
+  private x1L = 0;
+  private x2L = 0;
+  private y1L = 0;
+  private y2L = 0;
+  private x1R = 0;
+  private x2R = 0;
+  private y1R = 0;
+  private y2R = 0;
+
+  constructor(fs: number, freq: number, q: number, gainDb: number) {
+    const a = 10 ** (gainDb / 40);
+    const w = (2 * Math.PI * freq) / fs;
+    const cos = Math.cos(w);
+    const alpha = Math.sin(w) / (2 * q);
+    const a0 = 1 + alpha / a;
+    this.b0 = (1 + alpha * a) / a0;
+    this.b1 = (-2 * cos) / a0;
+    this.b2 = (1 - alpha * a) / a0;
+    this.a1 = (-2 * cos) / a0;
+    this.a2 = (1 - alpha / a) / a0;
+  }
+
+  processL(x: number): number {
+    const y = this.b0 * x + this.b1 * this.x1L + this.b2 * this.x2L - this.a1 * this.y1L - this.a2 * this.y2L;
+    this.x2L = this.x1L;
+    this.x1L = x;
+    this.y2L = this.y1L;
+    this.y1L = y;
+    return y;
+  }
+
+  processR(x: number): number {
+    const y = this.b0 * x + this.b1 * this.x1R + this.b2 * this.x2R - this.a1 * this.y1R - this.a2 * this.y2R;
+    this.x2R = this.x1R;
+    this.x1R = x;
+    this.y2R = this.y1R;
+    this.y1R = y;
+    return y;
+  }
+}
+
 export class PianoEngine implements InstrumentEngine {
   private fs: number;
+  private readonly enhanced: boolean;
   private voices: Voice[] = [];
   private params = new Map<number, KeyParams>();
   private partGain = new Map<number, number>();
@@ -638,6 +737,14 @@ export class PianoEngine implements InstrumentEngine {
   private resonanceOut = new Float32Array(BLOCK);
   private resonance: Resonance;
   private soundboard: Soundboard;
+  /** 改良版用: 響板の温かみ・芯・高域ロールオフと、木質打鍵音のローパス。 */
+  private bodyWarm?: StereoPeak;
+  private bodyPresence?: StereoPeak;
+  private outLpP = 0;
+  private outLpL = 0;
+  private outLpR = 0;
+  private knockAlpha = 1;
+  private knockState = 0;
   /** 直流を取り除くハイパスの状態（左右）。 */
   private hpIn = [0, 0];
   private hpOut = [0, 0];
@@ -646,20 +753,28 @@ export class PianoEngine implements InstrumentEngine {
   private visualPart: number | null = null;
   private snapshots: KeyboardSnapshot[] = [];
 
-  constructor(sampleRate: number) {
+  constructor(sampleRate: number, enhanced = false) {
     this.fs = sampleRate;
+    this.enhanced = enhanced;
     const lowest = 440 * 2 ** ((MIN_KEY - 69) / 12);
     let size = 1024;
     while (size < sampleRate / lowest + 8) size *= 2;
     this.mask = size - 1;
-    const excitationSize = Math.ceil(HAMMER_MAX_SECONDS * sampleRate) + Math.ceil((STRIKE_POSITION * sampleRate) / lowest) + 8;
+    const maxStrike = enhanced ? 0.14 : STRIKE_POSITION;
+    const excitationSize = Math.ceil(HAMMER_MAX_SECONDS * sampleRate) + Math.ceil((maxStrike * sampleRate) / lowest) + 8;
     for (let i = 0; i < MAX_VOICES; i++) this.voices.push(new Voice(size, excitationSize));
     this.scratch = new HammerScratch(sampleRate);
     this.soundboard = new Soundboard(sampleRate);
-    this.resonance = new Resonance(sampleRate);
+    this.resonance = new Resonance(sampleRate, enhanced);
+    if (enhanced) {
+      this.bodyWarm = new StereoPeak(sampleRate, 220, 1.1, 1.8);
+      this.bodyPresence = new StereoPeak(sampleRate, 1400, 1.1, 2.0);
+      this.outLpP = Math.exp((-2 * Math.PI * 8500) / sampleRate);
+      this.knockAlpha = 1 - Math.exp((-2 * Math.PI * 350) / sampleRate);
+    }
     this.hpCoef = 1 - (2 * Math.PI * 20) / sampleRate;
     // 分散フィルターの当てはめは重いので、打鍵時ではなく最初にまとめて済ませる。
-    for (let key = MIN_KEY; key <= MAX_KEY; key++) this.params.set(key, computeKeyParams(key, sampleRate));
+    for (let key = MIN_KEY; key <= MAX_KEY; key++) this.params.set(key, computeKeyParams(key, sampleRate, enhanced));
   }
 
   get activeVoices(): number {
@@ -671,7 +786,7 @@ export class PianoEngine implements InstrumentEngine {
   keyParams(key: number): KeyParams {
     let kp = this.params.get(key);
     if (!kp) {
-      kp = computeKeyParams(key, this.fs);
+      kp = computeKeyParams(key, this.fs, this.enhanced);
       this.params.set(key, kp);
     }
     return kp;
@@ -709,7 +824,7 @@ export class PianoEngine implements InstrumentEngine {
     voice.quiet = 0;
     voice.age = this.clock++;
 
-    const length = simulateHammer(kp, hammerVelocity(velocity), this.fs, this.scratch, voice.force);
+    const length = simulateHammer(kp, hammerVelocity(velocity), this.fs, this.scratch, voice.force, this.enhanced);
     voice.forceLength = length;
     voice.forcePos = 0;
     // 打弦点から両側に出た波のうち、アグラフ側は反転して遅れて戻る（打弦点による櫛形特性）。
@@ -779,7 +894,7 @@ export class PianoEngine implements InstrumentEngine {
         return buffer[(last - whole) & mask] * (1 - frac) + buffer[(last - Math.min(length - 1, whole + 1)) & mask] * frac;
       };
       // 打弦点の位置（鍵盤側の端から。サンプル）。
-      const strike = STRIKE_POSITION * period;
+      const strike = kp.strikePosition * period;
       const half = period / 2;
       const substeps = Math.max(1, Math.ceil(half / (STRING_POINTS - 1)));
       const h = half / ((STRING_POINTS - 1) * substeps);
@@ -802,7 +917,7 @@ export class PianoEngine implements InstrumentEngine {
       key: v.key,
       shapes,
       strike: v.age,
-      position: STRIKE_POSITION,
+      position: kp.strikePosition,
       released: v.released,
     });
   }
@@ -836,8 +951,14 @@ export class PianoEngine implements InstrumentEngine {
     board.fill(0, 0, count);
     resonanceIn.fill(0, 0, count);
     resonanceOut.fill(0, 0, count);
-    for (const v of this.voices) if (v.active) this.renderVoice(v, count);
-    this.resonance.process(resonanceIn, resonanceOut, count, this.pedals.size > 0);
+    let anyActive = false;
+    for (const v of this.voices) {
+      if (v.active) {
+        anyActive = true;
+        this.renderVoice(v, count);
+      }
+    }
+    this.resonance.process(resonanceIn, resonanceOut, count, this.pedals.size > 0, anyActive);
     for (let i = 0; i < count; i++) {
       const s = resonanceOut[i] * RESONANCE_GAIN;
       dryL[i] += s * Math.SQRT1_2;
@@ -846,14 +967,31 @@ export class PianoEngine implements InstrumentEngine {
     }
     this.soundboard.process(board, wetL, wetR, count);
 
+    const dryGain = this.enhanced ? ENHANCED_DRY_GAIN : DRY_GAIN;
+    const wetGain = this.enhanced ? ENHANCED_WET_GAIN : WET_GAIN;
+    const outGain = this.enhanced ? OUTPUT_GAIN * ENHANCED_OUTPUT_SCALE : OUTPUT_GAIN;
     const r = this.hpCoef;
     let inL = this.hpIn[0];
     let inR = this.hpIn[1];
     let hpL = this.hpOut[0];
     let hpR = this.hpOut[1];
+    const warm = this.bodyWarm;
+    const pres = this.bodyPresence;
+    const lpKeep = this.outLpP;
+    const lpTake = 1 - lpKeep;
+    let lpL = this.outLpL;
+    let lpR = this.outLpR;
     for (let i = 0; i < count; i++) {
-      const l = (dryL[i] * DRY_GAIN + wetL[i] * WET_GAIN) * OUTPUT_GAIN;
-      const rr = (dryR[i] * DRY_GAIN + wetR[i] * WET_GAIN) * OUTPUT_GAIN;
+      let l = (dryL[i] * dryGain + wetL[i] * wetGain) * outGain;
+      let rr = (dryR[i] * dryGain + wetR[i] * wetGain) * outGain;
+      if (warm && pres) {
+        l = pres.processL(warm.processL(l));
+        rr = pres.processR(warm.processR(rr));
+        lpL = lpTake * l + lpKeep * lpL;
+        lpR = lpTake * rr + lpKeep * lpR;
+        l = lpL;
+        rr = lpR;
+      }
       hpL = l - inL + r * hpL;
       hpR = rr - inR + r * hpR;
       inL = l;
@@ -865,6 +1003,8 @@ export class PianoEngine implements InstrumentEngine {
     this.hpIn[1] = inR;
     this.hpOut[0] = hpL;
     this.hpOut[1] = hpR;
+    this.outLpL = lpL;
+    this.outLpR = lpR;
   }
 
   private renderVoice(v: Voice, count: number): void {
@@ -872,11 +1012,14 @@ export class PianoEngine implements InstrumentEngine {
     const strings = kp.strings;
     const stages = kp.dispersionStages;
     const apCoef = kp.dispersionCoef;
-    const b0 = kp.lossB0;
-    const lossA = kp.lossA;
     const coupling = kp.coupling;
     const pedal = this.pedals.has(v.part);
-    const feedback = v.released && !pedal ? kp.damperGain : 1;
+    const damped = v.released && !pedal && kp.damperGain < 1;
+    // 改良版: 離鍵時はダンパーフェルトによる高域優先の減衰（damperLossA / damperLossB0）を使う。
+    const useFeltDamper = this.enhanced && damped;
+    const b0 = useFeltDamper ? kp.damperLossB0 : kp.lossB0;
+    const lossA = useFeltDamper ? kp.damperLossA : kp.lossA;
+    const feedback = !useFeltDamper && damped ? kp.damperGain : 1;
     const mask = this.mask;
     const { mono, stringOut } = this;
     const { dispersion, tune, loss, excitation } = v;
@@ -934,15 +1077,26 @@ export class PianoEngine implements InstrumentEngine {
     const killStep = v.kill > 0 ? 1 / (KILL_SECONDS * this.fs) : 0;
     let fade = v.kill > 0 ? v.kill : 1;
     let forcePos = v.forcePos;
+    const knockGain = this.enhanced ? ENHANCED_KNOCK_GAIN : KNOCK_GAIN;
+    const knockAlpha = this.knockAlpha;
+    let knockState = this.knockState;
     for (let i = 0; i < count; i++) {
       if (killStep > 0) fade = Math.max(0, fade - killStep);
       let s = mono[i] * gain * fade;
       dryL[i] += s * kp.panL;
       dryR[i] += s * kp.panR;
-      if (pedal) resonanceIn[i] += s;
-      if (forcePos < v.forceLength) s += v.force[forcePos++] * KNOCK_GAIN * partGain * fade;
+      if (pedal || this.enhanced) resonanceIn[i] += s;
+      if (forcePos < v.forceLength) {
+        let knock = v.force[forcePos++] * knockGain * partGain * fade;
+        if (this.enhanced) {
+          knockState += knockAlpha * (knock - knockState);
+          knock = knockState;
+        }
+        s += knock;
+      }
       board[i] += s;
     }
+    this.knockState = knockState;
     v.forcePos = forcePos;
 
     if (killStep > 0) {

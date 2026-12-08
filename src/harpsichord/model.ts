@@ -17,6 +17,7 @@ import type { InstrumentEngine, KeyboardSnapshot } from "../worklet/messages";
 
 const MAX_VOICES = 40;
 const STRINGS = 2;
+const MAX_STRINGS = 3;
 
 /**
  * 表示用の状態の取り出し。振動は速すぎて見えないので、周期に合わせて少しずつずらした瞬間を取り出し、
@@ -48,6 +49,20 @@ const DETUNE_CENTS = 1.5;
 const DAMPER_T60 = 0.07;
 /** 鍵を離すときに爪が弦をかすめる強さ（はじくときの強さに対する比）。 */
 const RELEASE_PLUCK = 0.02;
+/** 改良版チェンバロ（harpsichord2）の設定: 8'×2 + 4'×1、木製アクション音、響板の胴鳴り、フェルトダンパー。 */
+const ENHANCED_DRY_GAIN = 0.62;
+const ENHANCED_WET_GAIN = 0.11;
+const ENHANCED_BRIGHTNESS = 0.55;
+const ENHANCED_OUTPUT_SCALE = 0.56;
+const ENHANCED_FOUR_FOOT_GAIN = 0.42;
+const ENHANCED_PLUCK_CLICK_GAIN = 0.055;
+const ENHANCED_JACK_DROP_GAIN = 0.045;
+
+/** 鍵ごとの個体差に使う、再現性のある擬似乱数（0〜1）。 */
+function keyNoise(key: number, salt: number): number {
+  const x = Math.sin(key * 12.9898 + salt * 78.233) * 43758.5453;
+  return x - Math.floor(x);
+}
 
 type Points = ReadonlyArray<readonly [number, number]>;
 
@@ -85,6 +100,13 @@ export interface StringParams {
   allpass: number;
   lossB0: number;
   lossP: number;
+  /** 改良版用: 離鍵時（フェルト接触中）の高域優先ダンパー係数。 */
+  damperB0: number;
+  damperP: number;
+  /** この弦の音量倍率（4 フィート弦は控えめに鳴らす）。 */
+  gain: number;
+  /** 基音 f0 に対する周波数比（8' は約 1、4' は約 2）。 */
+  freqRatio: number;
   /** はじく位置（弦長に対する比）。 */
   pluck: number;
 }
@@ -112,15 +134,27 @@ const PLUCK_WIDTH: Points = [[29, 0.0003], [60, 0.00014], [89, 0.00007]];
 /** 音域ごとの音量バランスの補正（出力を測って調整した値）。 */
 const OUT_GAIN: Points = [[24, 1], [96, 1]];
 
-export function computeKeyParams(key: number, fs: number): KeyParams {
+export function computeKeyParams(key: number, fs: number, enhanced = false): KeyParams {
   const f0 = 440 * 2 ** ((key - 69) / 12);
   const t60 = interp(key, T60);
+  const count = enhanced ? MAX_STRINGS : STRINGS;
   const strings: StringParams[] = [];
-  for (let i = 0; i < STRINGS; i++) {
-    const freq = f0 * 2 ** ((i * DETUNE_CENTS) / 1200);
+  for (let i = 0; i < count; i++) {
+    const isFourFoot = i === 2;
+    const detune =
+      i === 0
+        ? 0
+        : isFourFoot
+          ? (keyNoise(key, 3) - 0.5) * 2.4
+          : enhanced
+            ? 1.0 + 1.2 * keyNoise(key, 1)
+            : i * DETUNE_CENTS;
+    const freqRatio = (isFourFoot ? 2 : 1) * 2 ** (detune / 1200);
+    const freq = f0 * freqRatio;
     const w = (2 * Math.PI * freq) / fs;
+    const strT60 = isFourFoot ? t60 * 0.65 : t60;
     // 基音の 1 往復あたりの減衰が t60 に合うように、損失フィルターの直流の利得を決める。
-    const perPeriod = 10 ** (-3 / (t60 * freq));
+    const perPeriod = 10 ** (-3 / (strT60 * freq));
     // 高い音では、損失フィルターだけで基音が減衰しすぎないように極を小さくする
     // （基音の減衰のうち、フィルターの高域落ちによるぶんを半分までにする）。
     // 損失フィルターの極は、4 kHz の減衰の速さから決める（1 往復あたりの減衰は、高い音ほど小さくする）。
@@ -138,7 +172,7 @@ export function computeKeyParams(key: number, fs: number): KeyParams {
     const dc = perPeriod / lowpassGain(pole, w);
     // 遅延ループ全体（遅延線 + 損失フィルター + オールパス）で 1 周期になるようにする。
     const total = fs / freq - lowpassDelay(pole, w);
-    const delay = Math.floor(total - 0.3);
+    const delay = Math.max(2, Math.floor(total - 0.3));
     const target = total - delay;
     // オールパスの位相遅延が基音で target になる係数を、二分法で求める。
     let lo = -0.6;
@@ -148,13 +182,21 @@ export function computeKeyParams(key: number, fs: number): KeyParams {
       if (allpassDelay(mid, w) > target) lo = mid;
       else hi = mid;
     }
+    const strDamper = 10 ** (-3 / (DAMPER_T60 * freq));
+    const damperP = Math.min(0.92, pole + 0.35);
+    const damperB0 = strDamper * (1 - damperP);
+    const pluckMul = i === 0 ? 1 : isFourFoot ? 1.25 : 1.6;
     strings.push({
       delay,
       allpass: (lo + hi) / 2,
       lossB0: dc * (1 - pole),
       lossP: pole,
+      damperB0,
+      damperP,
+      gain: isFourFoot ? ENHANCED_FOUR_FOOT_GAIN : 1,
+      freqRatio,
       // 2 本目は 1 本目より弦の中央寄りをはじく（音が丸い）。
-      pluck: Math.min(0.4, interp(key, PLUCK_POSITION) * (i === 0 ? 1 : 1.6)),
+      pluck: Math.min(0.42, interp(key, PLUCK_POSITION) * pluckMul),
     });
   }
   return {
@@ -184,32 +226,131 @@ class Voice {
   age = 0;
   kp!: KeyParams;
   amplitude = 0;
-  /** 2 本目の弦をはじくまでの残りサンプル数。 */
+  /** 2 本目の弦（8' 副弦）と 3 本目の弦（改良版の 4' 弦）をはじくまでの残りサンプル数。 */
   stagger = 0;
+  staggerFour = 0;
   /** 無音が続いているサンプル数。 */
   quiet = 0;
   buffers: Float32Array[] = [];
   write = 0;
-  loss = new Float64Array(STRINGS);
-  apIn = new Float64Array(STRINGS);
-  apOut = new Float64Array(STRINGS);
+  loss = new Float64Array(MAX_STRINGS);
+  apIn = new Float64Array(MAX_STRINGS);
+  apOut = new Float64Array(MAX_STRINGS);
   /** 表示用: 発音から数えた振動の周期数と、次に弦の形を取り出す周期数。 */
   visualPhase = 0;
   visualNext = 0;
 
-  constructor(size: number) {
-    for (let i = 0; i < STRINGS; i++) this.buffers.push(new Float32Array(size));
+  constructor(size: number, strings: number) {
+    for (let i = 0; i < strings; i++) this.buffers.push(new Float32Array(size));
   }
 
   reset(): void {
     for (const b of this.buffers) b.fill(0);
     this.write = 0;
+    this.stagger = 0;
+    this.staggerFour = 0;
     this.loss.fill(0);
     this.apIn.fill(0);
     this.apOut.fill(0);
     this.quiet = 0;
     this.visualPhase = 0;
     this.visualNext = 0;
+  }
+}
+
+/** 改良版チェンバロ用: 爪のはじきクリックや木製ジャック落下音を作る 2 次共振フィルター。 */
+class ActionResonator {
+  private readonly b0: number;
+  private readonly a1: number;
+  private readonly a2: number;
+  private x1 = 0;
+  private x2 = 0;
+  private y1 = 0;
+  private y2 = 0;
+  private pending = 0;
+
+  constructor(fs: number, freq: number, q: number) {
+    const w = (2 * Math.PI * freq) / fs;
+    const alpha = Math.sin(w) / (2 * q);
+    this.b0 = alpha / (1 + alpha);
+    this.a1 = (-2 * Math.cos(w)) / (1 + alpha);
+    this.a2 = (1 - alpha) / (1 + alpha);
+  }
+
+  trigger(impulse: number): void {
+    this.pending += impulse;
+  }
+
+  processAdd(out: Float32Array, count: number): void {
+    const { b0, a1, a2 } = this;
+    let x1 = this.x1;
+    let x2 = this.x2;
+    let y1 = this.y1;
+    let y2 = this.y2;
+    let pending = this.pending;
+    this.pending = 0;
+    for (let i = 0; i < count; i++) {
+      const x = pending + 1e-18;
+      pending = 0;
+      const y = b0 * (x - x2) - a1 * y1 - a2 * y2;
+      x2 = x1;
+      x1 = x;
+      y2 = y1;
+      y1 = y;
+      out[i] += y;
+    }
+    this.x1 = x1;
+    this.x2 = x2;
+    this.y1 = y1;
+    this.y2 = y2;
+  }
+}
+
+/** 改良版チェンバロ用: 響板の胴鳴りときらめきを整えるステレオ 2 次ピーキングフィルター。 */
+class StereoPeak {
+  private readonly b0: number;
+  private readonly b1: number;
+  private readonly b2: number;
+  private readonly a1: number;
+  private readonly a2: number;
+  private x1L = 0;
+  private x2L = 0;
+  private y1L = 0;
+  private y2L = 0;
+  private x1R = 0;
+  private x2R = 0;
+  private y1R = 0;
+  private y2R = 0;
+
+  constructor(fs: number, freq: number, q: number, gainDb: number) {
+    const a = 10 ** (gainDb / 40);
+    const w = (2 * Math.PI * freq) / fs;
+    const cos = Math.cos(w);
+    const alpha = Math.sin(w) / (2 * q);
+    const a0 = 1 + alpha / a;
+    this.b0 = (1 + alpha * a) / a0;
+    this.b1 = (-2 * cos) / a0;
+    this.b2 = (1 - alpha * a) / a0;
+    this.a1 = (-2 * cos) / a0;
+    this.a2 = (1 - alpha / a) / a0;
+  }
+
+  processL(x: number): number {
+    const y = this.b0 * x + this.b1 * this.x1L + this.b2 * this.x2L - this.a1 * this.y1L - this.a2 * this.y2L;
+    this.x2L = this.x1L;
+    this.x1L = x;
+    this.y2L = this.y1L;
+    this.y1L = y;
+    return y;
+  }
+
+  processR(x: number): number {
+    const y = this.b0 * x + this.b1 * this.x1R + this.b2 * this.x2R - this.a1 * this.y1R - this.a2 * this.y2R;
+    this.x2R = this.x1R;
+    this.x1R = x;
+    this.y2R = this.y1R;
+    this.y1R = y;
+    return y;
   }
 }
 
@@ -271,6 +412,7 @@ class Soundboard {
 
 export class HarpsichordEngine implements InstrumentEngine {
   private fs: number;
+  private readonly enhanced: boolean;
   private voices: Voice[] = [];
   private params = new Map<number, KeyParams>();
   private partGain = new Map<number, number>();
@@ -283,6 +425,14 @@ export class HarpsichordEngine implements InstrumentEngine {
   private wetL = new Float32Array(BLOCK);
   private wetR = new Float32Array(BLOCK);
   private soundboard: Soundboard;
+  /** 改良版用: 爪クリック・ジャック落下音の共振器と、響板ボディ EQ・高域ローパス。 */
+  private pluckClick?: ActionResonator;
+  private jackDrop?: ActionResonator;
+  private bodyWarm?: StereoPeak;
+  private bodySparkle?: StereoPeak;
+  private outLpP = 0;
+  private outLpL = 0;
+  private outLpR = 0;
   /** 高域を持ち上げるフィルターと、直流を取り除くハイパスの状態（左右）。 */
   private tiltIn = [0, 0];
   private hpIn = [0, 0];
@@ -294,16 +444,25 @@ export class HarpsichordEngine implements InstrumentEngine {
   private visualPart: number | null = null;
   private snapshots: KeyboardSnapshot[] = [];
 
-  constructor(sampleRate: number) {
+  constructor(sampleRate: number, enhanced = false) {
     this.fs = sampleRate;
+    this.enhanced = enhanced;
     const lowest = 440 * 2 ** ((MIN_KEY - 69) / 12);
     let size = 1024;
     while (size < sampleRate / lowest + 8) size *= 2;
     this.mask = size - 1;
-    for (let i = 0; i < MAX_VOICES; i++) this.voices.push(new Voice(size));
+    const strings = enhanced ? MAX_STRINGS : STRINGS;
+    for (let i = 0; i < MAX_VOICES; i++) this.voices.push(new Voice(size, strings));
     this.soundboard = new Soundboard(sampleRate);
+    if (enhanced) {
+      this.pluckClick = new ActionResonator(sampleRate, 3400, 2.5);
+      this.jackDrop = new ActionResonator(sampleRate, 320, 3.0);
+      this.bodyWarm = new StereoPeak(sampleRate, 240, 1.3, 2.4);
+      this.bodySparkle = new StereoPeak(sampleRate, 2400, 1.4, 1.8);
+      this.outLpP = Math.exp((-2 * Math.PI * 9500) / sampleRate);
+    }
     this.hpCoef = 1 - (2 * Math.PI * 25) / sampleRate;
-    for (let key = MIN_KEY; key <= MAX_KEY; key++) this.params.set(key, computeKeyParams(key, sampleRate));
+    for (let key = MIN_KEY; key <= MAX_KEY; key++) this.params.set(key, computeKeyParams(key, sampleRate, enhanced));
   }
 
   /** 検証用: 鍵の設定を返す。 */
@@ -342,17 +501,33 @@ export class HarpsichordEngine implements InstrumentEngine {
     voice.age = this.clock++;
     voice.amplitude = pluckAmplitude(velocity);
     this.pluck(voice, 0, voice.amplitude);
-    voice.stagger = Math.max(1, Math.round(STAGGER * this.fs));
+    if (this.enhanced) {
+      const n2 = 0.75 + 0.5 * keyNoise(key, 2);
+      const n4 = 0.75 + 0.5 * keyNoise(key, 4);
+      voice.stagger = Math.max(1, Math.round(STAGGER * n2 * this.fs));
+      voice.staggerFour = Math.max(1, Math.round(0.0032 * n4 * this.fs));
+      const partGain = this.partGain.get(part) ?? 1;
+      const jitter = 0.85 + 0.3 * keyNoise(key, this.clock & 31);
+      this.pluckClick?.trigger(voice.amplitude * partGain * ENHANCED_PLUCK_CLICK_GAIN * jitter);
+    } else {
+      voice.stagger = Math.max(1, Math.round(STAGGER * this.fs));
+    }
   }
 
   noteOff(part: number, key: number): void {
     for (const v of this.voices) {
       if (v.active && !v.released && v.part === part && v.key === key) {
         v.released = true;
-        // まだはじいていない 2 本目は、はじかない。
+        // まだはじいていない弦は、はじかない。
         v.stagger = 0;
-        // 爪が戻るときに弦をかすめる。
+        v.staggerFour = 0;
+        // 爪が戻るときに弦をかすめる。改良版は木製ジャックの落下音も響板に入れる。
         this.pluck(v, 0, -v.amplitude * RELEASE_PLUCK);
+        if (this.enhanced) {
+          const partGain = this.partGain.get(part) ?? 1;
+          const jitter = 0.85 + 0.3 * keyNoise(key, (this.clock + key) & 31);
+          this.jackDrop?.trigger(v.amplitude * partGain * ENHANCED_JACK_DROP_GAIN * jitter);
+        }
       }
     }
   }
@@ -403,14 +578,14 @@ export class HarpsichordEngine implements InstrumentEngine {
     const mask = this.mask;
     const last = write - 1;
     const shapes: Float32Array[] = [];
-    for (let s = 0; s < STRINGS; s++) {
+    for (let s = 0; s < v.kp.strings.length; s++) {
       const shape = new Float32Array(STRING_POINTS);
       shapes.push(shape);
       const sp = v.kp.strings[s];
       const buffer = v.buffers[s];
       const length = sp.delay;
       // 波が弦を 1 往復する時間（サンプル）。遅延線の長さに、フィルターの遅延が加わる。
-      const period = this.fs / (v.kp.f0 * 2 ** ((s * DETUNE_CENTS) / 1200));
+      const period = this.fs / (v.kp.f0 * sp.freqRatio);
       // delay サンプル前に遅延線に入った波。1 周（period）のうち、遅延線の先（フィルターの中）にあるぶんは、
       // 遅延線の最後の値で代える。
       const read = (delay: number): number => {
@@ -485,25 +660,49 @@ export class HarpsichordEngine implements InstrumentEngine {
     dryR.fill(0, 0, count);
     board.fill(0, 0, count);
     for (const v of this.voices) if (v.active) this.renderVoice(v, count);
+    if (this.enhanced) {
+      this.pluckClick?.processAdd(board, count);
+      this.jackDrop?.processAdd(board, count);
+    }
     this.soundboard.process(board, wetL, wetR, count);
 
     const hp = this.hpCoef;
+    const dryGain = this.enhanced ? ENHANCED_DRY_GAIN : DRY_GAIN;
+    const wetGain = this.enhanced ? ENHANCED_WET_GAIN : WET_GAIN;
+    const brightness = this.enhanced ? ENHANCED_BRIGHTNESS : BRIGHTNESS;
+    const outGain = this.enhanced ? OUTPUT_GAIN * ENHANCED_OUTPUT_SCALE : OUTPUT_GAIN;
+    const warm = this.bodyWarm;
+    const sparkle = this.bodySparkle;
+    const lpKeep = this.outLpP;
+    const lpTake = 1 - lpKeep;
+    let lpL = this.outLpL;
+    let lpR = this.outLpR;
     for (let i = 0; i < count; i++) {
-      const l = dryL[i] * DRY_GAIN + wetL[i] * WET_GAIN;
-      const r = dryR[i] * DRY_GAIN + wetR[i] * WET_GAIN;
+      const l = dryL[i] * dryGain + wetL[i] * wetGain;
+      const r = dryR[i] * dryGain + wetR[i] * wetGain;
       // 高域を持ち上げる。
-      const tl = l - BRIGHTNESS * tiltIn[0];
-      const tr = r - BRIGHTNESS * tiltIn[1];
+      let tl = l - brightness * tiltIn[0];
+      let tr = r - brightness * tiltIn[1];
       tiltIn[0] = l;
       tiltIn[1] = r;
+      if (warm && sparkle) {
+        tl = sparkle.processL(warm.processL(tl));
+        tr = sparkle.processR(warm.processR(tr));
+        lpL = lpTake * tl + lpKeep * lpL;
+        lpR = lpTake * tr + lpKeep * lpR;
+        tl = lpL;
+        tr = lpR;
+      }
       // 直流を取り除く。
       hpOut[0] = tl - hpIn[0] + hp * hpOut[0];
       hpOut[1] = tr - hpIn[1] + hp * hpOut[1];
       hpIn[0] = tl;
       hpIn[1] = tr;
-      outL[offset + i] = hpOut[0] * OUTPUT_GAIN;
-      outR[offset + i] = hpOut[1] * OUTPUT_GAIN;
+      outL[offset + i] = hpOut[0] * outGain;
+      outR[offset + i] = hpOut[1] * outGain;
     }
+    this.outLpL = lpL;
+    this.outLpR = lpR;
   }
 
   private renderVoice(v: Voice, count: number): void {
@@ -523,25 +722,34 @@ export class HarpsichordEngine implements InstrumentEngine {
     const visualStep = visualCycles * (1 + VISUAL_SLOW / kp.f0);
     const phaseStep = kp.f0 / this.fs;
 
+    const stringCount = kp.strings.length;
+    const enhanced = this.enhanced;
     for (let i = 0; i < count; i++) {
       if (v.stagger > 0 && --v.stagger === 0) {
         v.write = write;
         this.pluck(v, 1, v.amplitude);
       }
-      const damper = v.released ? kp.damper : 1;
+      if (v.staggerFour > 0 && --v.staggerFour === 0) {
+        v.write = write;
+        this.pluck(v, 2, v.amplitude);
+      }
+      const useFeltDamper = enhanced && v.released;
+      const damper = !useFeltDamper && v.released ? kp.damper : 1;
       let sum = 0;
-      for (let s = 0; s < STRINGS; s++) {
+      for (let s = 0; s < stringCount; s++) {
         const sp = kp.strings[s];
         const buffer = v.buffers[s];
         const read = buffer[(write - sp.delay) & mask];
-        // 損失フィルター → 調律用オールパス。
-        const loss = sp.lossB0 * read + sp.lossP * v.loss[s];
+        // 損失フィルター → 調律用オールパス。改良版は離鍵時に高域優先のフェルトダンパーを使う。
+        const lossB0 = useFeltDamper ? sp.damperB0 : sp.lossB0;
+        const lossP = useFeltDamper ? sp.damperP : sp.lossP;
+        const loss = lossB0 * read + lossP * v.loss[s];
         v.loss[s] = loss;
         const out = sp.allpass * loss + v.apIn[s] - sp.allpass * v.apOut[s];
         v.apIn[s] = loss;
         v.apOut[s] = out;
         buffer[write] = out * damper + 1e-18;
-        sum += read;
+        sum += read * sp.gain;
       }
       write = (write + 1) & mask;
       if (visual) {
@@ -569,8 +777,8 @@ export class HarpsichordEngine implements InstrumentEngine {
       }
       return;
     }
-    // 無音が 1 周期より長く続いたら止める（はじく前の 2 本目を待つ間は止めない）。
-    if (peak < SILENCE && v.stagger === 0) {
+    // 無音が 1 周期より長く続いたら止める（はじく前の弦を待つ間は止めない）。
+    if (peak < SILENCE && v.stagger === 0 && v.staggerFour === 0) {
       v.quiet += count;
       if (v.quiet > kp.strings[0].delay + BLOCK) v.active = false;
     } else {
