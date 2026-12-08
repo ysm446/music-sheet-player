@@ -33,6 +33,7 @@ export function registerInstrument(name: string, createEngine: (sampleRate: numb
     private engine = createEngine(sampleRate);
     /** 発音時刻の順に並べた予約済みイベント。 */
     private queue: QueuedNote[] = [];
+    private disposed = false;
 
     constructor() {
       super();
@@ -66,10 +67,14 @@ export function registerInstrument(name: string, createEngine: (sampleRate: numb
         case "visualize":
           this.engine.visualize(message.part);
           break;
+        case "dispose":
+          this.disposed = true;
+          break;
       }
     }
 
     process(_inputs: Float32Array[][], outputs: Float32Array[][]): boolean {
+      if (this.disposed) return false;
       const output = outputs[0];
       const left = output[0];
       const right = output[1] ?? left;

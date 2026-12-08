@@ -395,6 +395,30 @@ input[type="range"]:disabled {
   outline-offset: 2px;
 }
 
+/* パートの左右の位置。中央が基準なので、つまみより左に色は付けない。 */
+.part-pan {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11px;
+  color: var(--muted);
+}
+
+.part-pan input {
+  flex: 1;
+  min-width: 0;
+}
+
+.part-pan input[type="range"]::-webkit-slider-runnable-track {
+  background: var(--control-border);
+}
+
+.part-pan output {
+  width: 38px;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+
 .parts select {
   width: 100%;
   margin: 3px 0 4px;

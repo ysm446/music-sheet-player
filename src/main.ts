@@ -34,18 +34,23 @@ const osmd = new OpenSheetMusicDisplay(scoreEl, {
   followCursor: true,
 });
 const player = new Player();
-// 空間音響のスライダーは、左の欄と設定のウインドウの両方にある。どちらを動かしても、もう一方も同じ値にする。
-for (const effect of ["hall", "echo"] as const) {
-  const sliders = [$<HTMLInputElement>(effect), $<HTMLInputElement>("setting-" + effect)];
-  const outputs = [$<HTMLOutputElement>(effect + "-value"), $<HTMLOutputElement>(`setting-${effect}-value`)];
-  const storageKey = "acoustics-" + effect;
-  const saved = Number(localStorage.getItem(storageKey));
+// 音量と空間音響のスライダーは、左の欄と設定のウインドウの両方にある。どちらを動かしても、もう一方も同じ値にする。
+const SOUND_SLIDERS: { id: string; storageKey: string; fallback: number; set: (percent: number) => void }[] = [
+  { id: "volume", storageKey: "master-volume", fallback: 100, set: (percent) => player.setMasterVolume(percent / 100) },
+  { id: "hall", storageKey: "acoustics-hall", fallback: 0, set: (percent) => player.setEffect("hall", percent / 100) },
+  { id: "echo", storageKey: "acoustics-echo", fallback: 0, set: (percent) => player.setEffect("echo", percent / 100) },
+];
+for (const { id, storageKey, fallback, set } of SOUND_SLIDERS) {
+  const sliders = [$<HTMLInputElement>(id), $<HTMLInputElement>("setting-" + id)];
+  const outputs = [$<HTMLOutputElement>(id + "-value"), $<HTMLOutputElement>(`setting-${id}-value`)];
+  const stored = localStorage.getItem(storageKey);
+  const saved = stored === null ? NaN : Number(stored);
   const apply = (value: number) => {
     for (const slider of sliders) slider.value = String(value);
     for (const output of outputs) output.value = sliders[0].value + "%";
-    player.setEffect(effect, sliders[0].valueAsNumber / 100);
+    set(sliders[0].valueAsNumber);
   };
-  apply(Number.isFinite(saved) ? saved : 0);
+  apply(Number.isFinite(saved) ? saved : fallback);
   for (const slider of sliders) {
     slider.addEventListener("input", () => {
       apply(slider.valueAsNumber);
@@ -232,6 +237,23 @@ function engineKey(scoreName: string, partIndex: number): string {
   return `engine:${scoreName}:${partIndex}`;
 }
 
+/** パートの左右の位置（-100 = 左、0 = 中央、100 = 右）も、楽譜のファイル名とパートごとに覚えておく。 */
+function panKey(scoreName: string, partIndex: number): string {
+  return `pan:${scoreName}:${partIndex}`;
+}
+
+/**
+ * 左右の位置の既定値。バイオリンのパートは、同じ音を重ねたときに聞き分けられるよう、パートごとに少し左右に振る
+ * （以前は音源の中で付けていたずれと同じ向き・同じくらいの大きさ。スライダーの刻みに丸める）。ほかの楽器は中央。
+ */
+function defaultPan(engine: Engine, partIndex: number): number {
+  return engine === "violin" ? Math.round((-28 * Math.sin(partIndex * 2.4)) / 5) * 5 : 0;
+}
+
+function panLabel(value: number): string {
+  return value === 0 ? "中央" : `${value < 0 ? "左" : "右"} ${Math.abs(value)}`;
+}
+
 /**
  * 物理モデルのある楽器の見分け方。sound は instrument-sound の先頭、name はパート名、
  * programs は General MIDI のプログラム番号。上から順に調べる。
@@ -333,9 +355,40 @@ function renderParts(perf: Performance, scoreName: string, partSounds: string[])
           const engine = select.value as Engine;
           player.setEngine(part.index, engine);
           localStorage.setItem(engineKey(scoreName, part.index), engine);
+          // 左右の位置を自分で決めていなければ、新しい音源の既定の位置にする。
+          if (localStorage.getItem(panKey(scoreName, part.index)) === null) applyPan(defaultPan(engine, part.index));
           updateVisual();
         });
         li.append(select);
+
+        // 左右の位置。ダブルクリックで既定の位置（バイオリン以外は中央）に戻す。
+        const panRow = document.createElement("label");
+        panRow.className = "part-pan";
+        panRow.title = "このパートの左右の位置（ダブルクリックで既定の位置に戻す）";
+        const pan = document.createElement("input");
+        pan.type = "range";
+        pan.min = "-100";
+        pan.max = "100";
+        pan.step = "5";
+        pan.setAttribute("aria-label", `${part.name} の左右の位置`);
+        const panValue = document.createElement("output");
+        const applyPan = (value: number) => {
+          pan.value = String(value);
+          panValue.value = panLabel(pan.valueAsNumber);
+          player.setPan(part.index, pan.valueAsNumber / 100);
+        };
+        const savedPan = localStorage.getItem(panKey(scoreName, part.index));
+        applyPan(savedPan === null ? defaultPan(select.value as Engine, part.index) : Number(savedPan) || 0);
+        pan.addEventListener("input", () => {
+          applyPan(pan.valueAsNumber);
+          localStorage.setItem(panKey(scoreName, part.index), pan.value);
+        });
+        pan.addEventListener("dblclick", () => {
+          localStorage.removeItem(panKey(scoreName, part.index));
+          applyPan(defaultPan(select.value as Engine, part.index));
+        });
+        panRow.append("左右", pan, panValue);
+        li.append(panRow);
       }
       return li;
     }),
@@ -606,7 +659,8 @@ window.addEventListener("keydown", (event) => {
   if (event.key !== "ArrowRight" && event.key !== "ArrowLeft") return;
   if (event.ctrlKey || event.altKey || event.metaKey || event.shiftKey || !performance || settingsDialog.open) return;
   const focused = document.activeElement;
-  if (focused instanceof HTMLSelectElement || focused === tempoInput || focused?.closest(".acoustics")) return;
+  // プルダウンとスライダーにフォーカスがあるときは、そちらのキー操作を優先する。
+  if (focused instanceof HTMLSelectElement || (focused instanceof HTMLInputElement && focused.type === "range")) return;
   event.preventDefault();
   // 音が鳴り始める時刻（昇順、重複なし）。
   const onsets = [...new Set(performance.notes.map((n) => n.time))].sort((a, b) => a - b);

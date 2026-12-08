@@ -431,7 +431,8 @@ export class Score3D {
     layout.render();
     const svg = this.layoutHost.querySelector("svg");
     if (!svg) throw new Error("楽譜の SVG がありません");
-    const built = buildGeometry(new XMLSerializer().serializeToString(svg));
+    // OSMD は、隠す図形を透明な色（#12345600）で描く。SVGLoader が読めない色なので、「塗らない」に直しておく。
+    const built = buildGeometry(new XMLSerializer().serializeToString(svg).replace(/#12345600/gi, "none"));
 
     // 楽譜上の時刻 → x。その時刻の音符・休符のうち、いちばん左のもの。
     const xAt = new Map<number, number>();

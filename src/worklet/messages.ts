@@ -7,7 +7,9 @@ export type InstrumentMessage =
   /** 鳴っている音と予約済みの音を消し、ペダルも離す。part を省くと全パート。 */
   | { type: "silence"; part?: number }
   /** 楽器の動きの表示用に、このパートの楽器の状態を送り始める。null で止める。 */
-  | { type: "visualize"; part: number | null };
+  | { type: "visualize"; part: number | null }
+  /** この音源をもう使わない。処理を止める（止めないと、つないでいなくても計算を続ける）。 */
+  | { type: "dispose" };
 
 /**
  * 表示用に取り出した、ある瞬間の楽器の状態。AudioWorklet からメインスレッドに送る。

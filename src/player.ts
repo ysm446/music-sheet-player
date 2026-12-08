@@ -74,9 +74,51 @@ function eventOrder(e: TimedEvent): number {
   return e.pedal ? 1 : e.on ? 2 : 0;
 }
 
+/** 全体の音量の上限（1 = 楽譜どおり）。 */
+const MAX_MASTER_VOLUME = 1.5;
+/** 出口のリミッターが受け付ける入力の範囲（これを超えた音は ±1 に張り付く）と、そのまま通す大きさ。 */
+const LIMITER_RANGE = 4;
+const LIMITER_KNEE = 0.8;
+
+/**
+ * 出口のリミッターの特性。LIMITER_KNEE まではそのまま通し、それより大きい音は 1 を超えないように丸める。
+ * 遅れがなく、小さい音には何もしない（音量を持ち上げもしない）。
+ */
+function limiterCurve(): Float32Array<ArrayBuffer> {
+  const curve = new Float32Array(8193);
+  const half = (curve.length - 1) / 2;
+  for (let i = 0; i < curve.length; i++) {
+    const x = ((i - half) / half) * LIMITER_RANGE;
+    const size = Math.abs(x);
+    const out = size <= LIMITER_KNEE ? size : LIMITER_KNEE + (1 - LIMITER_KNEE) * Math.tanh((size - LIMITER_KNEE) / (1 - LIMITER_KNEE));
+    curve[i] = Math.sign(x) * out;
+  }
+  return curve;
+}
+
 export class Player {
   private acoustics?: Acoustics;
   private effects = { hall: 0, echo: 0 };
+  /** 全体の音量（空間音響のあと、リミッターの前）。 */
+  private master?: GainNode;
+  private masterVolume = 1;
+  /** パートごとの左右の位置（-1 = 左、0 = 中央、1 = 右）と、そのためのノード。 */
+  private pans = new Map<number, number>();
+  private panners = new Map<number, StereoPannerNode>();
+
+  /** 全体の音量（0〜1.5。1 = 楽譜どおり）。振幅は値の 2 乗に比例させる。 */
+  setMasterVolume(volume: number): void {
+    this.masterVolume = Math.min(MAX_MASTER_VOLUME, Math.max(0, volume));
+    if (this.master && this.ctx) this.master.gain.setTargetAtTime(this.masterVolume ** 2, this.ctx.currentTime, 0.015);
+  }
+
+  /** パートの左右の位置（-1 = 左、0 = 中央、1 = 右）。 */
+  setPan(partIndex: number, pan: number): void {
+    const value = Math.min(1, Math.max(-1, pan));
+    this.pans.set(partIndex, value);
+    const panner = this.panners.get(partIndex);
+    if (panner && this.ctx) panner.pan.setTargetAtTime(value, this.ctx.currentTime, 0.015);
+  }
 
   setEffect(effect: Effect, amount: number): void {
     this.effects[effect] = amount;
@@ -89,7 +131,11 @@ export class Player {
   }
   private ctx?: AudioContext;
   private ctxReady?: Promise<AudioContext>;
-  private models = new Map<Engine, AudioWorkletNode>();
+  /**
+   * 音源のノード。パートごとに 1 つずつ持つ（キーは「パート番号:音源」）。
+   * パートごとに分けてあるので、パートごとの左右の位置を付けられる。
+   */
+  private nodes = new Map<string, AudioWorkletNode>();
   /** パートごとの音源。指定のないパートは DEFAULT_ENGINE。 */
   private engines = new Map<number, Engine>();
   /** いまペダルを踏んでいるパート（予約済みのイベントまで含めた状態）。 */
@@ -120,7 +166,7 @@ export class Player {
   }
 
   get isReady(): boolean {
-    return this.models.size > 0;
+    return this.ctx !== undefined;
   }
 
   /** 曲頭からの現在位置（秒、テンポ 100% 換算）。 */
@@ -137,36 +183,86 @@ export class Player {
   private ensureContext(): Promise<AudioContext> {
     this.ctxReady ??= (async () => {
       const ctx = new AudioContext();
-      this.acoustics = new Acoustics(ctx, ctx.destination);
+      // 出口: 音源 → パートごとの左右の位置 → 空間音響 → 全体の音量 → リミッター → 出力。
+      const limiterInput = ctx.createGain();
+      limiterInput.gain.value = 1 / LIMITER_RANGE;
+      const limiter = ctx.createWaveShaper();
+      limiter.curve = limiterCurve();
+      limiterInput.connect(limiter).connect(ctx.destination);
+      this.master = ctx.createGain();
+      this.master.gain.value = this.masterVolume ** 2;
+      this.master.connect(limiterInput);
+      this.acoustics = new Acoustics(ctx, this.master);
       // 擦弦楽器は 1 つのモジュールに複数のプロセッサーが入っているので、同じ URL は 1 回だけ読み込む。
       for (const url of new Set(Object.values(MODELS).map((model) => model.url))) {
         await ctx.audioWorklet.addModule(url);
       }
-      for (const name of Object.keys(MODELS) as Engine[]) {
-        const node = new AudioWorkletNode(ctx, MODELS[name].processor, { numberOfInputs: 0, outputChannelCount: [2] });
-        node.connect(this.acoustics.input);
-        node.port.onmessage = (event: MessageEvent<InstrumentOutput>) => {
-          // 音源を切り替えた直後に、前の音源から遅れて届いたものは捨てる。
-          if (this.visualPart === null || this.getEngine(this.visualPart) !== name) return;
-          if (event.data.type === "visual") this.onVisual?.(event.data.snapshots);
-        };
-        this.models.set(name, node);
-      }
       this.ctx = ctx;
-      if (this.visualPart !== null) this.post(this.getEngine(this.visualPart), { type: "visualize", part: this.visualPart });
-      if (this.performance) this.applyParts();
+      if (this.performance) {
+        for (const part of this.performance.parts) this.node(part.index, this.getEngine(part.index));
+      }
+      if (this.visualPart !== null) this.post(this.visualPart, this.getEngine(this.visualPart), { type: "visualize", part: this.visualPart });
       return ctx;
     })();
     return this.ctxReady;
   }
 
-  private post(engine: Engine, message: InstrumentMessage): void {
-    this.models.get(engine)?.port.postMessage(message);
+  /** パートの左右の位置を付けるノード。なければ作る。 */
+  private panner(ctx: AudioContext, partIndex: number): StereoPannerNode {
+    let panner = this.panners.get(partIndex);
+    if (!panner) {
+      panner = ctx.createStereoPanner();
+      panner.pan.value = this.pans.get(partIndex) ?? 0;
+      if (this.acoustics) panner.connect(this.acoustics.input);
+      this.panners.set(partIndex, panner);
+    }
+    return panner;
   }
 
-  /** すべての物理モデル音源に送る。 */
-  private postAll(message: InstrumentMessage): void {
-    for (const node of this.models.values()) node.port.postMessage(message);
+  /** パートを鳴らす音源のノード。なければ作る（音声出力の準備前と、打楽器のパートは undefined）。 */
+  private node(partIndex: number, engine: Engine): AudioWorkletNode | undefined {
+    const ctx = this.ctx;
+    const part = this.performance?.parts[partIndex];
+    if (!ctx || !part || part.isDrum) return undefined;
+    const key = `${partIndex}:${engine}`;
+    let node = this.nodes.get(key);
+    if (!node) {
+      node = new AudioWorkletNode(ctx, MODELS[engine].processor, { numberOfInputs: 0, outputChannelCount: [2] });
+      node.connect(this.panner(ctx, partIndex));
+      node.port.onmessage = (event: MessageEvent<InstrumentOutput>) => {
+        // 表示するパートや音源を切り替えた直後に、前の音源から遅れて届いたものは捨てる。
+        if (this.visualPart !== partIndex || this.getEngine(partIndex) !== engine) return;
+        if (event.data.type === "visual") this.onVisual?.(event.data.snapshots);
+      };
+      this.nodes.set(key, node);
+      // MIDI の音量（CC7）と同じく、振幅を値の 2 乗に比例させる。
+      const volume = Math.min(1, part.volume);
+      node.port.postMessage({ type: "gain", part: partIndex, gain: volume * volume } satisfies InstrumentMessage);
+    }
+    return node;
+  }
+
+  /** パートの音源に送る。create が false なら、まだ作っていない音源には送らない。 */
+  private post(partIndex: number, engine: Engine, message: InstrumentMessage, create = true): void {
+    const node = create ? this.node(partIndex, engine) : this.nodes.get(`${partIndex}:${engine}`);
+    node?.port.postMessage(message);
+  }
+
+  /** いまある音源に送る。part を指定すると、そのパートの音源だけ。 */
+  private postAll(message: InstrumentMessage, partIndex?: number): void {
+    for (const [key, node] of this.nodes) {
+      if (partIndex === undefined || key.startsWith(`${partIndex}:`)) node.port.postMessage(message);
+    }
+  }
+
+  /** 音源のノードを捨てる（処理も止める）。 */
+  private disposeNode(key: string): void {
+    const node = this.nodes.get(key);
+    if (!node) return;
+    node.port.postMessage({ type: "dispose" } satisfies InstrumentMessage);
+    node.port.onmessage = null;
+    node.disconnect();
+    this.nodes.delete(key);
   }
 
   setPerformance(performance: Performance): void {
@@ -206,7 +302,11 @@ export class Player {
     this.solo.clear();
     this.setVisualPart(null);
     this.engines.clear();
-    this.applyParts();
+    // 前の楽譜の音源と左右の位置を捨てる。新しい楽譜の音源は、パートの音源が決まったとき（setEngine）に作る。
+    for (const key of [...this.nodes.keys()]) this.disposeNode(key);
+    for (const panner of this.panners.values()) panner.disconnect();
+    this.panners.clear();
+    this.pans.clear();
   }
 
   getEngine(partIndex: number): Engine {
@@ -217,14 +317,17 @@ export class Player {
   setEngine(partIndex: number, engine: Engine): void {
     const part = this.performance?.parts[partIndex];
     const previous = this.getEngine(partIndex);
-    if (!part || part.isDrum || previous === engine) return;
-    this.engines.set(partIndex, engine);
-    if (partIndex === this.visualPart) {
-      this.post(previous, { type: "visualize", part: null });
-      this.post(engine, { type: "visualize", part: partIndex });
+    if (!part || part.isDrum) return;
+    if (previous === engine) {
+      // 音源は変わらない。まだ作っていなければ、ここで作っておく。
+      this.node(partIndex, engine);
+      return;
     }
-    // 切り替え前の音源で鳴っている音・予約済みの音を消し、ペダルも離す。
-    this.post(previous, { type: "silence", part: partIndex });
+    this.engines.set(partIndex, engine);
+    // 切り替え前の音源は捨てる（鳴っている音・予約済みの音も消える）。
+    this.disposeNode(`${partIndex}:${previous}`);
+    if (partIndex === this.visualPart) this.post(partIndex, engine, { type: "visualize", part: partIndex });
+    else this.node(partIndex, engine);
     // 再生中なら、いまのペダルの状態を新しい音源に伝える。
     if (this.isPlaying && this.ctx && this.pedalDown.has(partIndex)) {
       this.sendPedal(partIndex, true, this.ctx.currentTime + LOOKAHEAD + 0.03);
@@ -233,9 +336,9 @@ export class Player {
 
   /** 楽器の動きを表示するパートを決める（null で止める）。そのパートの音源が、表示用のデータを送り始める。 */
   setVisualPart(partIndex: number | null): void {
-    if (this.visualPart !== null) this.post(this.getEngine(this.visualPart), { type: "visualize", part: null });
+    if (this.visualPart !== null) this.post(this.visualPart, this.getEngine(this.visualPart), { type: "visualize", part: null }, false);
     this.visualPart = partIndex;
-    if (partIndex !== null) this.post(this.getEngine(partIndex), { type: "visualize", part: partIndex });
+    if (partIndex !== null) this.post(partIndex, this.getEngine(partIndex), { type: "visualize", part: partIndex });
   }
 
   private sendPedal(partIndex: number, down: boolean, time: number): void {
@@ -243,18 +346,7 @@ export class Player {
     if (!part || part.isDrum) return;
     if (down) this.pedalDown.add(partIndex);
     else this.pedalDown.delete(partIndex);
-    this.post(this.getEngine(partIndex), { type: "pedal", down, part: partIndex, time });
-  }
-
-  /** パートごとの音量を音源に設定する。 */
-  private applyParts(): void {
-    if (!this.performance) return;
-    for (const part of this.performance.parts) {
-      if (part.isDrum) continue;
-      const volume = Math.min(1, part.volume);
-      // MIDI の音量（CC7）と同じく、振幅を値の 2 乗に比例させる。
-      this.postAll({ type: "gain", part: part.index, gain: volume * volume });
-    }
+    this.post(partIndex, this.getEngine(partIndex), { type: "pedal", down, part: partIndex, time });
   }
 
   async play(): Promise<void> {
@@ -339,7 +431,7 @@ export class Player {
     const part = this.performance?.parts[partIndex];
     // 打楽器の物理モデルはまだないので、鳴らさない。
     if (!part || part.isDrum) return;
-    this.post(this.getEngine(partIndex), { type: "note", on, part: partIndex, key, velocity, time, slurFrom, duration, bite });
+    this.post(partIndex, this.getEngine(partIndex), { type: "note", on, part: partIndex, key, velocity, time, slurFrom, duration, bite });
   }
 
   /** テンポ倍率（1 = 楽譜どおり）。再生中でも途切れずに切り替える。 */
@@ -378,7 +470,7 @@ export class Player {
     const before = parts.map((part) => this.isSilent(part));
     change();
     parts.forEach((part, i) => {
-      if (!before[i] && this.isSilent(part)) this.postAll({ type: "silence", part });
+      if (!before[i] && this.isSilent(part)) this.postAll({ type: "silence", part }, part);
     });
   }
 
