@@ -23,19 +23,21 @@ export interface NoteEvent {
   length?: number;
   /** アクセントの強さ（0〜1）。アクセント（>）0.7、マルカート（^）1、弱いアクセント 0.4。なければ省く。 */
   accent?: number;
+  spiccato?: boolean;
 }
 
 /** 奏法の記号から、音の長さの割合とアクセントの強さを決める。 */
-function readArticulations(voiceEntry: VoiceEntry): Pick<NoteEvent, "length" | "accent"> {
+function readArticulations(voiceEntry: VoiceEntry): Pick<NoteEvent, "length" | "accent" | "spiccato"> {
   let staccato = 0;
+  let spiccato = false;
   let tenuto = false;
   let portato = false;
   let accent = 0;
   for (const { articulationEnum: mark } of voiceEntry.Articulations) {
     switch (mark) {
       case ArticulationEnum.staccato: staccato = Math.max(staccato, 1); break;
-      case ArticulationEnum.staccatissimo:
-      case ArticulationEnum.spiccato: staccato = 2; break;
+      case ArticulationEnum.staccatissimo: staccato = 2; break;
+      case ArticulationEnum.spiccato: spiccato = true; staccato = 2; break;
       case ArticulationEnum.tenuto: tenuto = true; break;
       case ArticulationEnum.detachedlegato: portato = true; break;
       case ArticulationEnum.accent: accent = Math.max(accent, 0.7); break;
@@ -47,7 +49,7 @@ function readArticulations(voiceEntry: VoiceEntry): Pick<NoteEvent, "length" | "
     }
   }
   const length = portato || (tenuto && staccato === 1) ? 0.75 : staccato === 2 ? 0.3 : staccato === 1 ? 0.5 : tenuto ? 1 : undefined;
-  return { length, accent: accent > 0 ? accent : undefined };
+  return { length, spiccato: spiccato || undefined, accent: accent > 0 ? accent : undefined };
 }
 
 /** 楽譜上の 1 パート（楽器）。 */

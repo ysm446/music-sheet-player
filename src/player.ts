@@ -66,6 +66,7 @@ interface TimedEvent {
   /** 発音のイベント: アクセントの強さ（0〜1）と、擦弦楽器の弾き始めの噛みつき（0〜1）。 */
   accent?: number;
   bite?: number;
+  spiccato?: boolean;
   bowedOnly?: boolean;
 }
 
@@ -287,7 +288,7 @@ export class Player {
       const stroke = strokeEnd(n) - n.time;
       this.events.push({
         time: n.time, on: true, key: n.key, velocity: n.velocity, partIndex: n.partIndex, slurFrom: n.slurFrom, stroke,
-        accent: n.accent, bite: biteOf(n) || undefined,
+        accent: n.accent, spiccato: n.spiccato, bite: biteOf(n) || undefined,
       });
       const off = { on: false, key: n.key, velocity: 0, partIndex: n.partIndex };
       this.events.push({ ...off, time: n.time + soundingLength(n), bowedOnly: n.slurUntil === undefined ? undefined : false });
@@ -407,7 +408,10 @@ export class Player {
       (n) => n.time <= seconds + 1e-6 && n.time + n.duration > seconds + 1e-6 && !this.isSilent(n.partIndex),
     );
     if (notes.length === 0) return;
-    for (const n of notes) this.sendNote(n.partIndex, n.key, n.velocity, true, ctx.currentTime);
+    for (const n of notes) {
+      this.sendNote(n.partIndex, n.key, n.velocity, true, ctx.currentTime, undefined,
+        n.spiccato ? soundingLength(n) / this.rate : undefined, n.spiccato ? biteOf(n) : undefined, n.spiccato);
+    }
     this.previewNotes = notes;
     // 音符の残りの長さだけ鳴らす。長い音符は途中で切り、短い音符も聞き取れる長さにする。
     const longest = (Math.max(...notes.map((n) => n.time + n.duration - seconds)) * LEGATO) / this.rate;
@@ -427,11 +431,11 @@ export class Player {
   }
 
   /** パートの音源に、発音（on）または消音を送る。time は AudioContext の時刻。 */
-  private sendNote(partIndex: number, key: number, velocity: number, on: boolean, time: number, slurFrom?: number, duration?: number, bite?: number): void {
+  private sendNote(partIndex: number, key: number, velocity: number, on: boolean, time: number, slurFrom?: number, duration?: number, bite?: number, spiccato?: boolean): void {
     const part = this.performance?.parts[partIndex];
     // 打楽器の物理モデルはまだないので、鳴らさない。
     if (!part || part.isDrum) return;
-    this.post(partIndex, this.getEngine(partIndex), { type: "note", on, part: partIndex, key, velocity, time, slurFrom, duration, bite });
+    this.post(partIndex, this.getEngine(partIndex), { type: "note", on, part: partIndex, key, velocity, time, slurFrom, duration, bite, spiccato });
   }
 
   /** テンポ倍率（1 = 楽譜どおり）。再生中でも途切れずに切り替える。 */
@@ -503,7 +507,7 @@ export class Player {
       if (e.bowedOnly !== undefined && e.bowedOnly !== bowed) continue;
       // アクセントは、擦弦楽器では弾き始めの噛みつきで付ける（音の頭だけ強い）。ほかの楽器は音を強くする。
       const velocity = e.on && e.accent && !bowed ? Math.min(127, Math.round(e.velocity * (1 + ACCENT_VELOCITY * e.accent))) : e.velocity;
-      this.sendNote(e.partIndex, e.key, velocity, e.on, time, e.slurFrom, e.stroke === undefined ? undefined : e.stroke / this.rate, bowed ? e.bite : undefined);
+      this.sendNote(e.partIndex, e.key, velocity, e.on, time, e.slurFrom, e.stroke === undefined ? undefined : e.stroke / this.rate, bowed ? e.bite : undefined, e.spiccato);
     }
 
     if (this.position >= perf.totalTime + 0.5) {

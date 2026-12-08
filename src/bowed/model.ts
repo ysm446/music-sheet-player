@@ -614,6 +614,9 @@ class Voice {
   /** 弾き始めの噛みつきの強さ（0〜1）と、その音の弾き始めからのサンプル数。 */
   bite = 0;
   biteAge = 0;
+  /** 跳弓の接触の進み（0〜1）。step が 0 のときは通常の運弓。 */
+  contactPhase = 0;
+  contactStep = 0;
   /** 手の揺らぎ: 2 つの波の速さ（rad/サンプル）と、揺らす対象ごとの位相。 */
   driftStep = [0, 0];
   driftPhase = new Float64Array(8);
@@ -715,7 +718,7 @@ export class BowedEngine implements InstrumentEngine {
   /** 擦弦楽器にペダルはない。 */
   setPedal(): void {}
 
-  noteOn(part: number, key: number, velocity: number, slurFrom?: number, duration?: number, bite = 0): void {
+  noteOn(part: number, key: number, velocity: number, slurFrom?: number, duration?: number, bite = 0, spiccato = false): void {
     if (!this.params.has(key)) return;
     if (velocity <= 0) {
       this.noteOff(part, key);
@@ -787,6 +790,17 @@ export class BowedEngine implements InstrumentEngine {
     voice.baseForce = (bowForce(velocity, key) - BOW_FORCE_OFFSET) * Math.max(1, BOW_POSITION / position) ** FORCE_BY_POSITION + BOW_FORCE_OFFSET;
     voice.bowVelTarget = voice.baseVel;
     voice.forceTarget = voice.baseForce;
+    voice.contactPhase = 0;
+    voice.contactStep = 0;
+    if (spiccato) {
+      // 着地した時点で弓は横に動いている。押し込みと跳ね返りの間だけ弦に力を伝える。
+      const contact = Math.max(0.001, Math.min(0.075, (duration ?? 0.1) * 0.65));
+      voice.contactStep = 1 / (contact * this.fs);
+      voice.bowVel = voice.baseVel;
+      voice.force = voice.baseForce;
+      voice.accentHold = 0;
+      voice.accent = 1;
+    }
     voice.bite = Math.min(1, Math.max(0, bite)) * interp(key, BITE_BY_KEY);
     voice.biteAge = 0;
     // 弱い音ほど、弓をゆっくり動かし始める。
@@ -1135,11 +1149,17 @@ export class BowedEngine implements InstrumentEngine {
       // 摩擦を解いて、弦と弓の速度差 delta（滑り速度）を求める。
       let delta = relative;
       const wasStuck = stuck;
-      if (force > 1e-6) {
-        const limit = force * MU_STATIC;
+      let contact = 1;
+      if (v.contactStep > 0) {
+        contact = 4 * v.contactPhase * (1 - v.contactPhase);
+        v.contactPhase = Math.min(1, v.contactPhase + v.contactStep);
+      }
+      const pressure = force * contact;
+      if (pressure > 1e-6) {
+        const limit = pressure * MU_STATIC;
         const magnitude = relative < 0 ? -relative : relative;
         // 滑っている場合の解（速度差が負の向きにそろえて解く）
-        const c = -magnitude + force * MU_DYNAMIC;
+        const c = -magnitude + pressure * MU_DYNAMIC;
         const b = SLIP_VELOCITY + c;
         const disc = b * b - 4 * SLIP_VELOCITY * (limit - magnitude);
         const canSlip = magnitude > limit || (b < 0 && disc >= 0);
@@ -1187,7 +1207,7 @@ export class BowedEngine implements InstrumentEngine {
       hissSeed ^= hissSeed << 5;
       const white = (hissSeed >>> 0) / 4294967296 - 0.5;
       hissLow += (white - hissLow) * hissCoef;
-      const hiss = stuck ? 0 : (white - hissLow) * (delta < 0 ? -delta : delta) * hissLevel;
+      const hiss = stuck ? 0 : (white - hissLow) * (delta < 0 ? -delta : delta) * hissLevel * contact;
       const sample = (tone2 + hiss) * gain * fade * accent;
       bus[i] += sample;
       const magnitude = fromBridgeRaw < 0 ? -fromBridgeRaw : fromBridgeRaw;
