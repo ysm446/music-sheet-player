@@ -297,9 +297,9 @@ function updateButtons(): void {
 const INSTRUMENTS: { label: string; models: Engine[] }[] = [
   { label: "ピアノ", models: ["piano", "piano2"] },
   { label: "バイオリン", models: ["violin", "violin2", "violin3"] },
-  { label: "ビオラ", models: ["viola", "viola2"] },
-  { label: "チェロ", models: ["cello", "cello2"] },
-  { label: "コントラバス", models: ["contrabass", "contrabass2"] },
+  { label: "ビオラ", models: ["viola", "viola2", "viola3"] },
+  { label: "チェロ", models: ["cello", "cello2", "cello3"] },
+  { label: "コントラバス", models: ["contrabass", "contrabass2", "contrabass3"] },
   { label: "チェンバロ", models: ["harpsichord", "harpsichord2"] },
   { label: "フルート", models: ["flute"] },
 ];
@@ -340,10 +340,13 @@ function isBowedEngine(engine: Engine): boolean {
     engine === "violin3" ||
     engine === "viola" ||
     engine === "viola2" ||
+    engine === "viola3" ||
     engine === "cello" ||
     engine === "cello2" ||
+    engine === "cello3" ||
     engine === "contrabass" ||
-    engine === "contrabass2"
+    engine === "contrabass2" ||
+    engine === "contrabass3"
   );
 }
 

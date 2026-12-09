@@ -208,7 +208,7 @@ export interface BowedInstrument {
    */
   enhanced?: boolean;
   /**
-   * 改良版のうち、こもりを抑えた明瞭な音色にするか（`violin3`。enhanced と合わせて使う）。
+   * 改良版のうち、こもりを抑えた明瞭な音色にするか（`violin3` / `viola3` / `cello3` / `contrabass3`。enhanced と合わせて使う）。
    * 胴の 4〜5.5 kHz の共鳴を戻して 2 次駒ロールオフを高くし、中域の谷を浅く、
    * 弓毛幅の空間平均を弱め、弓擦れ音の上限を上げる。摩擦と奏法は改良版のまま。
    */
@@ -296,6 +296,24 @@ export const BOWED_INSTRUMENTS = {
     outGain: [[48, 1.65], [54, 1.38], [58, 1.62], [66, 1.56], [76, 1.60], [87, 1.68], [96, 1.25]],
     enhanced: true,
   },
+  viola3: {
+    bodyScaleLow: 0.82,
+    bodyScaleHigh: 0.9,
+    bodyDetail: 1,
+    toneScale: 0.88,
+    bowHiss: 1,
+    vibratoRate: 5.4,
+    vibratoDepth: 0.0075,
+    vibratoDelay: 0.17,
+    lowestOpen: 48,
+    openStrings: [48, 55, 62, 69],
+    fingerSpan: 7,
+    bowLength: 0.55,
+    // viola2 の値の約 0.9 倍（高い音域は 0.76〜0.85 倍）。高域を戻したぶん大きくなる音量を、viola2 にそろえる。
+    outGain: [[48, 1.48], [54, 1.24], [58, 1.46], [66, 1.40], [76, 1.36], [87, 1.28], [96, 1.21]],
+    enhanced: true,
+    clear: true,
+  },
   cello: {
     bodyScaleLow: 0.38,
     bodyScaleHigh: 0.6,
@@ -326,6 +344,24 @@ export const BOWED_INSTRUMENTS = {
     bowLength: 0.5,
     outGain: [[36, 2.35], [40, 2.25], [45, 2.15], [51, 1.95], [58, 1.92], [69, 2.05], [78, 1.85], [84, 1.6]],
     enhanced: true,
+  },
+  cello3: {
+    bodyScaleLow: 0.38,
+    bodyScaleHigh: 0.6,
+    bodyDetail: 1,
+    toneScale: 0.63,
+    bowHiss: 1,
+    vibratoRate: 5.0,
+    vibratoDepth: 0.0072,
+    vibratoDelay: 0.19,
+    lowestOpen: 36,
+    openStrings: [36, 43, 50, 57],
+    fingerSpan: 5,
+    bowLength: 0.5,
+    // cello2 の値の 0.8 倍（高域を戻したぶん大きくなる音量を、cello2 にそろえる）。
+    outGain: [[36, 1.88], [40, 1.80], [45, 1.72], [51, 1.56], [58, 1.54], [69, 1.64], [78, 1.48], [84, 1.28]],
+    enhanced: true,
+    clear: true,
   },
   contrabass: {
     bodyScaleLow: 0.22,
@@ -358,6 +394,24 @@ export const BOWED_INSTRUMENTS = {
     bowLength: 0.45,
     outGain: [[24, 3.3], [30, 3.1], [36, 2.65], [42, 2.45], [50, 2.1], [58, 1.95], [66, 1.8], [72, 1.65]],
     enhanced: true,
+  },
+  contrabass3: {
+    bodyScaleLow: 0.22,
+    bodyScaleHigh: 0.45,
+    bodyDetail: 1,
+    toneScale: 0.48,
+    bowHiss: 1,
+    vibratoRate: 4.6,
+    vibratoDepth: 0.0045,
+    vibratoDelay: 0.24,
+    lowestOpen: 28,
+    openStrings: [28, 33, 38, 43],
+    fingerSpan: 4,
+    bowLength: 0.45,
+    // contrabass2 の値の 0.8 倍（高域を戻したぶん大きくなる音量を、contrabass2 にそろえる）。
+    outGain: [[24, 2.64], [30, 2.48], [36, 2.12], [42, 1.96], [50, 1.68], [58, 1.56], [66, 1.44], [72, 1.32]],
+    enhanced: true,
+    clear: true,
   },
 } as const satisfies Record<string, BowedInstrument>;
 
@@ -446,7 +500,7 @@ const ENHANCED_BODY_MODES: ReadonlyArray<readonly [number, number, number, numbe
 ];
 
 /**
- * 明瞭版（`clear`。`violin3`）の胴の主要共鳴。ENHANCED_BODY_MODES は 3.8 kHz より上の共鳴がなく、
+ * 明瞭版（`clear`。`violin3` / `viola3` / `cello3` / `contrabass3`）の胴の主要共鳴（バイオリン基準）。ENHANCED_BODY_MODES は 3.8 kHz より上の共鳴がなく、
  * 845〜1270 Hz の谷も深くて、こもって聞こえた（現行比で 5 kHz 以上が 12〜25 dB、1〜2 kHz が最大 11 dB 低い）。
  * 低域とブリッジヒルはそのままに、中域の谷を浅くし、4.1 kHz と 5.5 kHz の共鳴を戻す。
  */
@@ -1886,7 +1940,7 @@ export class BowedEngine implements InstrumentEngine {
     const ribbonCenter = clear ? CLEAR_RIBBON_CENTER : 0.5;
     const ribbonSide = (1 - ribbonCenter) / 2;
     const onsetDark =
-      clear && onsetAge < 0.25 * fs ? CLEAR_ONSET_DARK * (1 - Math.min(1, v.bite)) * Math.exp(-onsetAge / (CLEAR_ONSET_TIME * fs)) : 0;
+      clear && onsetAge < 0.25 * fs ? CLEAR_ONSET_DARK * (1 - Math.min(1, v.bite)) * Math.exp(-onsetAge / (CLEAR_ONSET_TIME * sizeScale * fs)) : 0;
     const openToneCoef = toneCoef * (1 - onsetDark);
     const hissCoef = 1 - Math.exp((-2 * Math.PI * hissCutoffHz) / fs);
     const hissTopCoef = enhanced ? 1 - Math.exp((-2 * Math.PI * hissTopHz) / fs) : 1;
