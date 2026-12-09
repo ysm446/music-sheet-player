@@ -12,6 +12,7 @@ const MODELS = {
   piano2: { url: pianoProcessorUrl, processor: "piano2-processor" },
   violin: { url: bowedProcessorUrl, processor: "violin-processor" },
   violin2: { url: bowedProcessorUrl, processor: "violin2-processor" },
+  violin3: { url: bowedProcessorUrl, processor: "violin3-processor" },
   viola: { url: bowedProcessorUrl, processor: "viola-processor" },
   viola2: { url: bowedProcessorUrl, processor: "viola2-processor" },
   cello: { url: bowedProcessorUrl, processor: "cello-processor" },

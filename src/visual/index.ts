@@ -19,6 +19,7 @@ const STROBE_NOTE = "ゆっくり動いて見えるように、振動を間引�
 const VIEWS: Record<Engine, { create: (seed: number) => View; note: string }> = {
   violin: { create: (seed) => new BowedView([["E", 76], ["A", 69], ["D", 62], ["G", 55]], "violin", seed), note: BOWED_NOTE },
   violin2: { create: (seed) => new BowedView([["E", 76], ["A", 69], ["D", 62], ["G", 55]], "violin2", seed), note: BOWED_NOTE },
+  violin3: { create: (seed) => new BowedView([["E", 76], ["A", 69], ["D", 62], ["G", 55]], "violin3", seed), note: BOWED_NOTE },
   viola: { create: (seed) => new BowedView([["A", 69], ["D", 62], ["G", 55], ["C", 48]], "viola", seed), note: BOWED_NOTE },
   viola2: { create: (seed) => new BowedView([["A", 69], ["D", 62], ["G", 55], ["C", 48]], "viola2", seed), note: BOWED_NOTE },
   cello: { create: (seed) => new BowedView([["A", 57], ["D", 50], ["G", 43], ["C", 36]], "cello", seed), note: BOWED_NOTE },

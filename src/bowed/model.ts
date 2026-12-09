@@ -207,6 +207,12 @@ export interface BowedInstrument {
    * スラーの連続指移動（シフティング）、有機的ビブラート、実際の弓向き反転による弓返しを有効にする。
    */
   enhanced?: boolean;
+  /**
+   * 改良版のうち、こもりを抑えた明瞭な音色にするか（`violin3`。enhanced と合わせて使う）。
+   * 胴の 4〜5.5 kHz の共鳴を戻して 2 次駒ロールオフを高くし、中域の谷を浅く、
+   * 弓毛幅の空間平均を弱め、弓擦れ音の上限を上げる。摩擦と奏法は改良版のまま。
+   */
+  clear?: boolean;
 }
 
 export const BOWED_INSTRUMENTS = {
@@ -240,6 +246,24 @@ export const BOWED_INSTRUMENTS = {
     bowLength: 0.55,
     outGain: [[55, 1.48], [61, 1.32], [65, 1.60], [69, 1.44], [73, 1.66], [84, 1.68], [94, 1.35], [100, 1.05]],
     enhanced: true,
+  },
+  violin3: {
+    bodyScaleLow: 1,
+    bodyScaleHigh: 1,
+    bodyDetail: 1,
+    toneScale: 1.05,
+    bowHiss: 1,
+    vibratoRate: 5.7,
+    vibratoDepth: 0.011,
+    vibratoDelay: 0.15,
+    lowestOpen: 55,
+    openStrings: [55, 62, 69, 76],
+    fingerSpan: 7,
+    bowLength: 0.55,
+    // violin2 の値の 0.83 倍（高域を戻したぶん大きくなる音量を、violin2 にそろえる）。
+    outGain: [[55, 1.23], [61, 1.10], [65, 1.33], [69, 1.20], [73, 1.38], [84, 1.40], [94, 1.12], [100, 0.87]],
+    enhanced: true,
+    clear: true,
   },
   viola: {
     bodyScaleLow: 0.82,
@@ -421,6 +445,41 @@ const ENHANCED_BODY_MODES: ReadonlyArray<readonly [number, number, number, numbe
   [3800, 4.8, 0.62, 0.3],
 ];
 
+/**
+ * 明瞭版（`clear`。`violin3`）の胴の主要共鳴。ENHANCED_BODY_MODES は 3.8 kHz より上の共鳴がなく、
+ * 845〜1270 Hz の谷も深くて、こもって聞こえた（現行比で 5 kHz 以上が 12〜25 dB、1〜2 kHz が最大 11 dB 低い）。
+ * 低域とブリッジヒルはそのままに、中域の谷を浅くし、4.1 kHz と 5.5 kHz の共鳴を戻す。
+ */
+const CLEAR_BODY_MODES: ReadonlyArray<readonly [number, number, number, number]> = [
+  [212, 6.5, 0.42, -0.1],
+  [278, 10.5, 0.84, -0.18],
+  [402, 12, 0.48, 0.22],
+  [454, 11.5, 0.74, 0.32],
+  [538, 12, 0.86, -0.32],
+  [690, 12, 0.48, 0.38],
+  [845, 11, 0.56, -0.38],
+  [1030, 10, 0.62, 0.2],
+  [1270, 9, 0.70, -0.28],
+  [1600, 7.5, 0.76, 0.42],
+  [2060, 4.6, 1.10, -0.45],
+  [2520, 4.0, 1.30, 0.32],
+  [3060, 4.6, 1.08, -0.22],
+  [4100, 5, 0.66, 0.3],
+  [5500, 4, 0.36, 0],
+];
+/** 明瞭版の 2 次駒カットオフ（Hz）、弓毛幅（弦長に対する割合の半分）と中央の重み、弓擦れ音の上限（Hz）。 */
+const CLEAR_BODY_CUTOFF = 10500;
+const CLEAR_RIBBON_HALF = 0.005;
+const CLEAR_RIBBON_CENTER = 0.7;
+const CLEAR_HISS_TOP = 7500;
+/**
+ * 明瞭版の弓の乗り始め: 弦の振動が整うまで（数十 ms）は基音より先に高域が出て、きしみに聞こえる。
+ * 弾き始めだけ音色のローパスを CLEAR_ONSET_DARK のぶん絞り、CLEAR_ONSET_TIME 秒の速さで開く。
+ * 噛みつき（アクセント）の付いた音は、そのぶん絞らない。
+ */
+const CLEAR_ONSET_DARK = 0.5;
+const CLEAR_ONSET_TIME = 0.03;
+
 /** 改良版モデルの胴: 2 次駒カットオフ（Hz、バイオリン基準）と、木箱の 4 段オールパス拡散の設定。 */
 const ENHANCED_BODY_CUTOFF = 5400;
 const ENHANCED_DIFFUSE_G = 0.38;
@@ -469,14 +528,14 @@ class Body {
   constructor(fs: number, instrument: BowedInstrument, bodySeed = 0) {
     this.enhanced = Boolean(instrument.enhanced);
     // 大きい楽器ほど駒のカットオフを低く、木箱の拡散遅延を長くする（バイオリンは倍率 1）。
-    const bodyCutoff = ENHANCED_BODY_CUTOFF * instrument.bodyScaleHigh;
+    const bodyCutoff = (instrument.clear ? CLEAR_BODY_CUTOFF : ENHANCED_BODY_CUTOFF) * instrument.bodyScaleHigh;
     this.cutoffP = this.enhanced ? Math.exp((-2 * Math.PI * bodyCutoff) / fs) : 0;
     if (this.enhanced) {
       const diffuseScale = Math.min(2.4, 1 / Math.sqrt(instrument.bodyScaleLow));
       this.diffuseL = ENHANCED_DIFFUSE_MS_L.map((ms) => new ShortAllpass(Math.round((ms * diffuseScale * fs) / 1000)));
       this.diffuseR = ENHANCED_DIFFUSE_MS_R.map((ms) => new ShortAllpass(Math.round((ms * diffuseScale * fs) / 1000)));
     }
-    const baseModes = this.enhanced ? ENHANCED_BODY_MODES : BODY_MODES;
+    const baseModes = this.enhanced ? (instrument.clear ? CLEAR_BODY_MODES : ENHANCED_BODY_MODES) : BODY_MODES;
     const detail = instrument.bodyDetail * (this.enhanced ? 0.72 : 1);
     const fineCount = detail > 0 ? Math.ceil(Math.log2(FINE_RANGE[1] / FINE_RANGE[0]) * FINE_PER_OCTAVE) : 0;
     const size = baseModes.length + fineCount;
@@ -1248,7 +1307,7 @@ export class BowedEngine implements InstrumentEngine {
     this.decimation = this.enhanced ? DECIMATION_ENHANCED : DECIMATION;
     this.historyL = new Float64Array(this.decimation.length);
     this.historyR = new Float64Array(this.decimation.length);
-    this.perPlayer = instrument === "violin" || instrument === "violin2";
+    this.perPlayer = instrument === "violin" || instrument === "violin2" || instrument === "violin3";
     this.forceCoef = 1 - Math.exp(-1 / (FORCE_TIME * this.fs));
     this.releaseCoef = 1 - Math.exp(-1 / (RELEASE_TIME * this.fs));
     for (let key = MIN_KEY; key <= MAX_KEY; key++) this.params.set(key, computeStringParams(key, this.fs, this.instrument));
@@ -1821,7 +1880,14 @@ export class BowedEngine implements InstrumentEngine {
     let vibNoise = v.vibNoise;
 
     const hissCutoffHz = (enhanced ? ENHANCED_HISS_LOW : HISS_CUTOFF) * this.instrument.toneScale;
-    const hissTopHz = ENHANCED_HISS_TOP * this.instrument.toneScale;
+    const clear = Boolean(this.instrument.clear);
+    const hissTopHz = (clear ? CLEAR_HISS_TOP : ENHANCED_HISS_TOP) * this.instrument.toneScale;
+    const ribbonHalf = clear ? CLEAR_RIBBON_HALF : 0.01;
+    const ribbonCenter = clear ? CLEAR_RIBBON_CENTER : 0.5;
+    const ribbonSide = (1 - ribbonCenter) / 2;
+    const onsetDark =
+      clear && onsetAge < 0.25 * fs ? CLEAR_ONSET_DARK * (1 - Math.min(1, v.bite)) * Math.exp(-onsetAge / (CLEAR_ONSET_TIME * fs)) : 0;
+    const openToneCoef = toneCoef * (1 - onsetDark);
     const hissCoef = 1 - Math.exp((-2 * Math.PI * hissCutoffHz) / fs);
     const hissTopCoef = enhanced ? 1 - Math.exp((-2 * Math.PI * hissTopHz) / fs) : 1;
     // 弾き始めのかすれ。ひと弓の始まりからの時間で決める（スラーの途中の音は、ひと弓の続きなので強めない）。
@@ -1925,11 +1991,11 @@ export class BowedEngine implements InstrumentEngine {
         const b1Sample = bridge[(write - bWhole - 1) & mask];
         fromBridgeRaw = b0Sample + (b1Sample - b0Sample) * bFrac;
         // 有限の弓毛幅（弦長の約 2.0%）による駒側ピックアップの空間平均。ループ外なので音程に影響しない。
-        const ribbonSpan = Math.min(Math.max(1, bWhole - 2), Math.max(1, Math.round(0.01 * (bDelay + nutDelay))));
+        const ribbonSpan = Math.min(Math.max(1, bWhole - 2), Math.max(1, Math.round(ribbonHalf * (bDelay + nutDelay))));
         fromBridgePickup =
-          0.5 * fromBridgeRaw +
-          0.25 * bridge[(write - Math.max(1, bWhole - ribbonSpan)) & mask] +
-          0.25 * bridge[(write - bWhole - 1 - ribbonSpan) & mask];
+          ribbonCenter * fromBridgeRaw +
+          ribbonSide * bridge[(write - Math.max(1, bWhole - ribbonSpan)) & mask] +
+          ribbonSide * bridge[(write - bWhole - 1 - ribbonSpan) & mask];
         loss = b0 * fromBridgeRaw + p * loss;
         fromBridge = -loss;
         fromNut = -readLagrange(nut, write, nutDelay);
@@ -1986,7 +2052,8 @@ export class BowedEngine implements InstrumentEngine {
         let muDynamic = MU_DYNAMIC;
         if (enhanced) {
           const onsetGrip = onsetAge < 0.04 * sizeScale * fs ? Math.exp(-onsetAge / (0.015 * sizeScale * fs)) : 0;
-          const gripJitter = (0.075 + 0.11 * Math.max(onsetGrip, rebowDamp)) * lowKeyCalm;
+          // 明瞭版は弾き始めの引っかかりの強調を付けない（振動が整うのが遅れ、その間の高域がきしみに聞こえる）。
+          const gripJitter = (0.075 + 0.11 * Math.max(clear ? 0 : onsetGrip, rebowDamp)) * lowKeyCalm;
           const mod = Math.max(-0.35, Math.min(0.35, gripJitter * rosinNorm));
           muStatic = MU_STATIC * (1 + mod);
           muDynamic = MU_DYNAMIC * (1 + 0.45 * mod);
@@ -2049,7 +2116,7 @@ export class BowedEngine implements InstrumentEngine {
       }
       // 改良版: 同じ音の連打（弓返し）の瞬間は音色をわずかに暗くし、低音弦では手首の区切りも付ける。
       const rebowShade = enhanced ? 1 - 0.45 * rebowDamp : accent;
-      const effToneCoef = enhanced && rebowShade < 0.99 ? toneCoef * (0.58 + 0.42 * rebowShade) : toneCoef;
+      const effToneCoef = enhanced && rebowShade < 0.99 ? openToneCoef * (0.58 + 0.42 * rebowShade) : openToneCoef;
       tone1 += (fromBridgePickup - tone1) * effToneCoef;
       tone2 += (tone1 - tone2) * effToneCoef;
       // 弓の毛が擦れる音。滑っている間だけ出る。改良版は上限ローパスでバンドパス化し、弓返しでも少し強める。

@@ -296,7 +296,7 @@ function updateButtons(): void {
  */
 const INSTRUMENTS: { label: string; models: Engine[] }[] = [
   { label: "ピアノ", models: ["piano", "piano2"] },
-  { label: "バイオリン", models: ["violin", "violin2"] },
+  { label: "バイオリン", models: ["violin", "violin2", "violin3"] },
   { label: "ビオラ", models: ["viola", "viola2"] },
   { label: "チェロ", models: ["cello", "cello2"] },
   { label: "コントラバス", models: ["contrabass", "contrabass2"] },
@@ -337,6 +337,7 @@ function isBowedEngine(engine: Engine): boolean {
   return (
     engine === "violin" ||
     engine === "violin2" ||
+    engine === "violin3" ||
     engine === "viola" ||
     engine === "viola2" ||
     engine === "cello" ||
@@ -358,7 +359,7 @@ function defaultEnsemble(part: Part, sound: string, totalParts: number): boolean
  * （以前は音源の中で付けていたずれと同じ向き・同じくらいの大きさ。スライダーの刻みに丸める）。ほかの楽器は中央。
  */
 function defaultPan(engine: Engine, partIndex: number): number {
-  return engine === "violin" || engine === "violin2" ? Math.round((-28 * Math.sin(partIndex * 2.4)) / 5) * 5 : 0;
+  return engine === "violin" || engine === "violin2" || engine === "violin3" ? Math.round((-28 * Math.sin(partIndex * 2.4)) / 5) * 5 : 0;
 }
 
 function panLabel(value: number): string {
