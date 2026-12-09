@@ -16,7 +16,16 @@ if errorlevel 1 (
   exit /b 1
 )
 
-if not exist "node_modules\" (
+rem node_modules が無い、または package.json / package-lock.json が
+rem 前回のインストール後に更新されていれば npm install する。
+set "NEED_INSTALL="
+if not exist "node_modules\.install-stamp" set "NEED_INSTALL=1"
+if not defined NEED_INSTALL (
+  node -e "const fs=require('fs');const t=f=>fs.statSync(f).mtimeMs;const s=t('node_modules/.install-stamp');process.exit(['package.json','package-lock.json'].some(f=>fs.existsSync(f)&&t(f)>s)?1:0)"
+  if errorlevel 1 set "NEED_INSTALL=1"
+)
+
+if defined NEED_INSTALL (
   echo 依存パッケージをインストールしています...
   call npm install
   if errorlevel 1 (
@@ -24,6 +33,7 @@ if not exist "node_modules\" (
     pause
     exit /b 1
   )
+  type nul > "node_modules\.install-stamp"
 )
 
 echo ビルドしています...
