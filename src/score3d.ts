@@ -41,6 +41,48 @@ export interface Score3DColors {
 export const SCORE_3D_EFFECTS = ["float", "fade", "dim", "fall"] as const;
 export type Score3DEffect = (typeof SCORE_3D_EFFECTS)[number];
 
+/**
+ * 再生位置の光の幕のシェーダー。板を 2 枚使う。1 枚は楽譜と直角に立っていて（斜めから見える）、
+ * もう 1 枚は楽譜の面に沿った細い帯（FRONT。正面から見ると、直角の板は線にしか見えないので）。
+ * vDist は、直角の板では楽譜の面からの距離、帯では再生位置からの左右の距離。
+ * vUv.y は下端 0 〜 上端 1。色はテーマの再生位置の色。背景が明るいテーマでも見えるように、加算ではなく
+ * ふつうの重ね方にして、明るさは不透明度で付ける。
+ */
+const GATE_VERTEX_SHADER = /* glsl */ `
+  varying vec2 vUv;
+  varying float vDist;
+  void main() {
+    vUv = uv;
+    vec4 world = modelMatrix * vec4(position, 1.0);
+    #ifdef FRONT
+      vDist = world.x - modelMatrix[3].x;
+    #else
+      vDist = world.z;
+    #endif
+    gl_Position = projectionMatrix * viewMatrix * world;
+  }
+`;
+const GATE_FRAGMENT_SHADER = /* glsl */ `
+  uniform vec3 uColor;
+  uniform float uTime;
+  varying vec2 vUv;
+  varying float vDist;
+  void main() {
+    // 上下の端へ向かって消える。
+    float vertical = smoothstep(0.0, 0.24, vUv.y) * smoothstep(1.0, 0.76, vUv.y);
+    // ゆっくりした明滅。
+    float pulse = 1.0 + 0.12 * sin(uTime * 2.2);
+    #ifdef FRONT
+      // 再生位置の細い線（芯）と、左右へ消えるにじみ。
+      float alpha = vertical * (0.55 * exp(-vDist * vDist / 1.6) + 0.2 * exp(-abs(vDist) / 3.5) * pulse);
+    #else
+      // 楽譜の面の細い線（芯）と、そのまわりの淡い幕。幕は手前と奥へ向かって消える。
+      float alpha = vertical * (0.6 * exp(-vDist * vDist / 3.0) + 0.3 * exp(-abs(vDist) / 13.0) * pulse);
+    #endif
+    gl_FragColor = vec4(uColor, alpha);
+  }
+`;
+
 /** 図形の種類（頂点ごとに持つ）。動かないもの 2 種と、再生位置が通ると消えるもの 2 種。 */
 const KIND_STAFF = 0; // 五線
 const KIND_FIXED = 1; // 小節線、音部記号、調号、拍子記号、括弧
@@ -550,7 +592,9 @@ export class Score3D {
   private readonly camera = new THREE.PerspectiveCamera(VERTICAL_FOV, 1, 10, 100000);
   private readonly controls: OrbitControls;
   private readonly material: THREE.ShaderMaterial;
-  private readonly gate: THREE.Mesh<THREE.PlaneGeometry, THREE.MeshBasicMaterial>;
+  private readonly gate: THREE.Mesh<THREE.PlaneGeometry, THREE.ShaderMaterial>;
+  /** 再生位置の光の幕のうち、楽譜の面に沿った細い帯。 */
+  private readonly gateFront: THREE.Mesh<THREE.PlaneGeometry, THREE.ShaderMaterial>;
   /** 文字（画像を貼った四角）用。uniform は material と同じものを使う。 */
   private readonly textMaterial: THREE.ShaderMaterial;
   private readonly meshes: THREE.Mesh[] = [];
@@ -614,15 +658,39 @@ export class Score3D {
       defines: { USE_ATLAS: 1 },
       uniforms: { ...this.material.uniforms, uAtlas: { value: null } },
     });
-    // 再生位置に立つ、楽譜と直角の薄い板。音符はここを通ると消え始める。
+    // 再生位置に立つ、楽譜と直角の光の幕。音符はここを通ると消え始める。
+    // 楽譜の面（z = 0）に細く明るい線があり、手前と奥、上下の端へ向かって透けて消える（矩形の輪郭を見せない）。
     this.gate = new THREE.Mesh(
       new THREE.PlaneGeometry(1, 1),
-      new THREE.MeshBasicMaterial({ transparent: true, opacity: 0.22, side: THREE.DoubleSide, depthWrite: false, fog: false }),
+      new THREE.ShaderMaterial({
+        vertexShader: GATE_VERTEX_SHADER,
+        fragmentShader: GATE_FRAGMENT_SHADER,
+        transparent: true,
+        side: THREE.DoubleSide,
+        depthWrite: false,
+        uniforms: { uColor: { value: new THREE.Color() }, uTime: { value: 0 } },
+      }),
     );
     this.gate.rotation.y = Math.PI / 2;
     this.gate.visible = false;
     this.gate.renderOrder = 1;
     this.scene.add(this.gate);
+    // 色と時刻は、直角の板と同じ値を使う。
+    this.gateFront = new THREE.Mesh(
+      new THREE.PlaneGeometry(1, 1),
+      new THREE.ShaderMaterial({
+        vertexShader: GATE_VERTEX_SHADER,
+        fragmentShader: GATE_FRAGMENT_SHADER,
+        transparent: true,
+        side: THREE.DoubleSide,
+        depthWrite: false,
+        defines: { FRONT: 1 },
+        uniforms: this.gate.material.uniforms,
+      }),
+    );
+    this.gateFront.visible = false;
+    this.gateFront.renderOrder = 1;
+    this.scene.add(this.gateFront);
 
     this.controls = new OrbitControls(this.camera, this.renderer.domElement);
     // 注視点は再生位置に付いていくので、ドラッグでの平行移動はさせない。
@@ -734,6 +802,8 @@ export class Score3D {
     const margin = 60;
     this.gate.scale.set(70, this.height + margin * 1.4, 1);
     this.gate.visible = true;
+    this.gateFront.scale.set(30, this.height + margin * 1.4, 1);
+    this.gateFront.visible = true;
 
     // 楽譜の高さが画面に収まる距離。1 段だけの楽譜では近づきすぎるので、下限を置く。
     // 斜めから見ると手前側が大きく見えるので、そのぶん離す。
@@ -766,6 +836,7 @@ export class Score3D {
     this.textMaterial.uniforms.uAtlas.value = null;
     this.stepTimes = [];
     this.gate.visible = false;
+    this.gateFront.visible = false;
     this.render();
   }
 
@@ -779,7 +850,7 @@ export class Score3D {
     (uniforms.uStaff.value as THREE.Color).set(colors.staffLine);
     (uniforms.uBackground.value as THREE.Color).set(colors.background);
     (uniforms.uAccent.value as THREE.Color).set(colors.accent);
-    this.gate.material.color.set(colors.accent);
+    (this.gate.material.uniforms.uColor.value as THREE.Color).set(colors.accent);
     this.scene.background = new THREE.Color(colors.background);
     this.render();
   }
@@ -875,6 +946,8 @@ export class Score3D {
       const x = targetX + this.lag;
       this.material.uniforms.uPlay.value = x;
       this.gate.position.set(x, this.centerY, 20);
+      this.gateFront.position.set(x, this.centerY, 0.5);
+      this.gate.material.uniforms.uTime.value = window.performance.now() / 1000;
       // カメラと注視点を、再生位置と一緒に動かす（ドラッグで変えた向きと距離は保つ）。
       const shift = x + this.distance * 0.3 - this.controls.target.x;
       this.controls.target.x += shift;
