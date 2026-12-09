@@ -3,7 +3,7 @@ import type { ScoreFile } from "./api";
 import { Player, type Engine } from "./player";
 import instrumentIcons from "./instrument-icons.svg?raw";
 import { buildPerformance, type Part, type Performance, type Step } from "./score";
-import { Score3D, SCORE_3D_EFFECTS, type Score3DEffect } from "./score3d";
+import { Score3D, SCORE_3D_EFFECTS, SCORE_3D_LAYOUTS, type Score3DEffect, type Score3DLayout } from "./score3d";
 import { drawScoreMarks, markClass, SCORE_MARKS } from "./score-marks";
 import { settings } from "./settings";
 import { DEFAULT_THEME, isThemeId, THEMES, type ThemeId } from "./theme";
@@ -630,6 +630,21 @@ view2dButton.addEventListener("click", () => setView3d(false));
 view3dButton.addEventListener("click", () => setView3d(true));
 settingView3d.addEventListener("change", () => setView3d(settingView3d.checked));
 
+/** 3D 表示での楽譜の並べ方（横に流れる／段で表示）。 */
+{
+  const settingLayout = $<HTMLSelectElement>("setting-3d-layout");
+  const LAYOUT_KEY = "view-3d-layout";
+  const isLayout = (value: string | null): value is Score3DLayout => (SCORE_3D_LAYOUTS as readonly string[]).includes(value ?? "");
+  const saved = settings.getItem(LAYOUT_KEY);
+  settingLayout.value = isLayout(saved) ? saved : SCORE_3D_LAYOUTS[0];
+  score3d.setLayout(settingLayout.value as Score3DLayout);
+  settingLayout.addEventListener("change", () => {
+    if (!isLayout(settingLayout.value)) return;
+    score3d.setLayout(settingLayout.value);
+    settings.setItem(LAYOUT_KEY, settingLayout.value);
+  });
+}
+
 /** 3D 表示で、再生位置が通り過ぎた音符の見せ方。 */
 {
   const settingEffect = $<HTMLSelectElement>("setting-effect");
@@ -656,19 +671,27 @@ settingView3d.addEventListener("change", () => setView3d(settingView3d.checked))
   });
 }
 
-/** 3D 表示で、文字（練習番号、強弱、速度など）と運指を表示するかどうか。どちらも既定は表示。 */
+/** 3D 表示で、文字（練習番号、強弱、速度など）、運指、小節番号を表示するかどうか。どれも既定は表示。 */
 {
   const settingLabels = $<HTMLInputElement>("setting-3d-labels");
   const settingFingerings = $<HTMLInputElement>("setting-3d-fingerings");
   const LABELS_KEY = "view-3d-labels";
   const FINGERINGS_KEY = "view-3d-fingerings";
+  const settingMeasureNumbers = $<HTMLInputElement>("setting-3d-measure-numbers");
+  const MEASURE_NUMBERS_KEY = "view-3d-measure-numbers";
   settingLabels.checked = settings.getItem(LABELS_KEY) !== "0";
   settingFingerings.checked = settings.getItem(FINGERINGS_KEY) !== "0";
+  settingMeasureNumbers.checked = settings.getItem(MEASURE_NUMBERS_KEY) !== "0";
   const apply = (): void => {
     score3d.setLayerVisible("labels", settingLabels.checked);
     score3d.setLayerVisible("fingerings", settingFingerings.checked);
+    score3d.setLayerVisible("measureNumbers", settingMeasureNumbers.checked);
   };
   apply();
+  settingMeasureNumbers.addEventListener("change", () => {
+    apply();
+    settings.setItem(MEASURE_NUMBERS_KEY, settingMeasureNumbers.checked ? "1" : "0");
+  });
   settingLabels.addEventListener("change", () => {
     apply();
     settings.setItem(LABELS_KEY, settingLabels.checked ? "1" : "0");

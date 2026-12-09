@@ -109,6 +109,13 @@
           <input id="setting-view-3d" type="checkbox" />
         </label>
         <label class="setting">
+          <span title="横に流れる: 1 段の長い楽譜に沿って進む。段で表示: 2D の楽譜のように段を並べ、下へ進む">楽譜の並べ方</span>
+          <select id="setting-3d-layout">
+            <option value="flow">横に流れる</option>
+            <option value="rows">段で表示（下へ進む）</option>
+          </select>
+        </label>
+        <label class="setting">
           <span>通り過ぎた音符</span>
           <select id="setting-effect">
             <option value="float">浮き上がって消える</option>
@@ -124,6 +131,10 @@
         <label class="setting">
           <span>運指を表示する</span>
           <input id="setting-3d-fingerings" type="checkbox" />
+        </label>
+        <label class="setting">
+          <span>小節番号を表示する</span>
+          <input id="setting-3d-measure-numbers" type="checkbox" />
         </label>
         <label class="setting">
           <span title="3D 表示で、1 秒に画面を描く回数の上限">FPS の上限</span>

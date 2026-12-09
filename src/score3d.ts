@@ -1,16 +1,23 @@
 /**
  * 楽譜の 3D 表示（実験的）。
  *
- * 表示用とは別の OSMD で、楽譜を 1 段の横長（改行なし）に描き、その SVG の図形を three.js で空間に置く。
+ * 表示用とは別の OSMD で楽譜を描き、その SVG の図形を three.js で空間に置く。
  * 図形そのものは平ら（厚みなし）で、紙にあたる面は描かない（楽譜が空中に浮いて見える）。
- * カメラは再生位置に合わせて五線に沿って進み、再生位置が通り過ぎた音符は消えていく（見せ方は SCORE_3D_EFFECTS から選ぶ）。
- * 消え方は「再生位置より左にどれだけ離れたか」だけで決まる（頂点シェーダーで計算する）ので、
+ * 並べ方は 2 つ（Score3DLayout）。
+ * - flow: 1 段の横長（改行なし）。カメラは再生位置に合わせて五線に沿って進む。
+ * - rows: 2D の楽譜のように、表示の幅で折り返して段を上から下へ並べる。カメラは左右に動かず、
+ *   再生位置が次の段へ進むたびに、1 段ぶん下へ進む（楽譜が上へ送られて見える）。
+ * どちらも、既定の視点は正面（ドラッグで回せる）。
+ * 再生位置が通り過ぎた音符は消えていく（見せ方は SCORE_3D_EFFECTS から選ぶ）。
+ * 消え方は「再生位置よりどれだけ前にあるか」だけで決まる（頂点シェーダーで計算する）ので、
  * 再生位置を戻したり、反復で前に戻ったりすると、その先の音符はまた現れる。
+ * 「どれだけ前か」は、段を左から右へ、上の段から順につないだ 1 本の道のり（Row の説明を参照）で測る。
  *
  * 文字（練習番号、強弱、速度、運指など）は SVG の text 要素なので、1 枚の画像（canvas）に描いておき、それを貼った四角として置く。
- * 「文字」（練習番号とその枠、強弱、速度など）、「運指」、描き足した記号（src/score-marks.ts。スピッカートの印など）は、
+ * 「文字」（練習番号とその枠、強弱、速度など）、「運指」、「小節番号」、描き足した記号（src/score-marks.ts。スピッカートの印など）は、
  * 層（Score3DLayer）に分けてあり、それぞれ表示するかどうかを選べる。
- * 曲名、パート名、小節番号は描かない。
+ * 小節番号は、小節線と同じように、再生位置が通っても消さない。
+ * 曲名、パート名は描かない。
  */
 import { OpenSheetMusicDisplay } from "opensheetmusicdisplay";
 import * as THREE from "three";
@@ -19,8 +26,11 @@ import { SVGLoader } from "three/addons/loaders/SVGLoader.js";
 import type { Step } from "./score";
 import { drawScoreMarks, markClass, SCORE_MARKS, type ScoreMark } from "./score-marks";
 
-/** 表示するかどうかを選べる層。labels: 練習番号とその枠、強弱、速度などの文字。fingerings: 運指。ほかは、描き足した記号。 */
-export type Score3DLayer = "labels" | "fingerings" | ScoreMark;
+/** 表示するかどうかを選べる層。labels: 練習番号とその枠、強弱、速度などの文字。fingerings: 運指。measureNumbers: 小節番号。ほかは、描き足した記号。 */
+export type Score3DLayer = "labels" | "fingerings" | "measureNumbers" | ScoreMark;
+/** 文字（画像を貼った四角）でできている層。 */
+const TEXT_LAYERS = ["labels", "fingerings", "measureNumbers"] as const;
+type TextLayer = (typeof TEXT_LAYERS)[number];
 
 export interface Score3DColors {
   /** 音符・記号。 */
@@ -40,6 +50,10 @@ export interface Score3DColors {
  */
 export const SCORE_3D_EFFECTS = ["float", "fade", "dim", "fall"] as const;
 export type Score3DEffect = (typeof SCORE_3D_EFFECTS)[number];
+
+/** 楽譜の並べ方。flow: 1 段の横長で、横に流れる。rows: 段に折り返して、下へ進む。 */
+export const SCORE_3D_LAYOUTS = ["flow", "rows"] as const;
+export type Score3DLayout = (typeof SCORE_3D_LAYOUTS)[number];
 
 /**
  * 再生位置の光の幕のシェーダー。板を 2 枚使う。1 枚は楽譜と直角に立っていて（斜めから見える）、
@@ -106,6 +120,14 @@ const WIPE_MIN_WIDTH = 24;
 /** 図形をまとめる単位の幅。画面の外のまとまりは描かれない。 */
 const CHUNK_WIDTH = 3000;
 const VERTICAL_FOV = 38;
+/** 光の幕を、五線の範囲から上下にはみ出させる長さのもと。 */
+const GATE_MARGIN = 60;
+/** 段で並べるとき、画面の 1 画素あたりの楽譜の大きさを決める倍率（1 で、SVG の単位 1 がほぼ 1 画素）と、段の幅の範囲。 */
+const ROWS_SCALE = 1.15;
+const ROWS_MIN_WIDTH = 600;
+const ROWS_MAX_WIDTH = 1800;
+/** 段で並べるとき、楽譜の左右と上下に空ける余白。 */
+const ROWS_MARGIN = 40;
 
 /** 文字を描いておく画像の、SVG の単位 1 あたりの画素数と、大きさの上限。 */
 const TEXT_SCALE = 4;
@@ -115,6 +137,62 @@ const ATLAS_MAX_HEIGHT = 4096;
 const TEXT_HEIGHT = 5;
 /** 運指の数字を、どの音符と一緒に動かすかを決めるときの、左右の距離の上限。 */
 const FINGERING_REACH = 14;
+
+/**
+ * 楽譜の 1 段。再生位置の進み具合は、段をつないだ 1 本の道のりで測る:
+ * 段の中の x にある図形の道のりは x - startX + offset（offset は、前の段までの幅の合計）。
+ * 1 段の横長（flow）では段は 1 つだけで、道のりは x と同じ。
+ */
+interface Row {
+  startX: number;
+  offset: number;
+  /** 次の段との境目の y（上向き）。これより上にある図形が、この段のもの。最後の段は -Infinity。 */
+  below: number;
+  /** 段の上下の中央と高さ（五線の範囲）。 */
+  centerY: number;
+  height: number;
+}
+
+/** y（上向き）にある図形の段。 */
+function rowAt(rows: Row[], y: number): Row {
+  return rows.find((row) => y > row.below) ?? rows[rows.length - 1];
+}
+
+/** OSMD が折り返して描いた楽譜の、段の一覧（上から順）。 */
+function systemRows(layout: OpenSheetMusicDisplay): Row[] {
+  // 段ごとの、小節の範囲（SVG の単位。y は下向き）。OSMD の長さの単位は五線の線の間隔で、SVG ではその 10 倍。
+  const boxes = new Map<object, { left: number; right: number; top: number; bottom: number }>();
+  for (const list of layout.GraphicSheet.MeasureList) {
+    for (const measure of list) {
+      const system = measure?.ParentMusicSystem;
+      if (!measure || !system) continue;
+      const shape = measure.PositionAndShape;
+      const left = shape.AbsolutePosition.x * 10;
+      const top = shape.AbsolutePosition.y * 10;
+      let box = boxes.get(system);
+      if (!box) boxes.set(system, (box = { left: Infinity, right: -Infinity, top: Infinity, bottom: -Infinity }));
+      box.left = Math.min(box.left, left);
+      box.right = Math.max(box.right, left + shape.Size.width * 10);
+      box.top = Math.min(box.top, top);
+      // 五線の高さは、線の間隔 4 つぶん。
+      box.bottom = Math.max(box.bottom, top + 40);
+    }
+  }
+  const sorted = [...boxes.values()].sort((a, b) => a.top - b.top);
+  let offset = 0;
+  return sorted.map((box, i) => {
+    const next = sorted[i + 1];
+    const row: Row = {
+      startX: box.left,
+      offset,
+      below: next ? -(box.bottom + next.top) / 2 : -Infinity,
+      centerY: -(box.top + box.bottom) / 2,
+      height: box.bottom - box.top,
+    };
+    offset += box.right - box.left;
+    return row;
+  });
+}
 
 /** まとめて動かす図形（1 つの音符、1 本の連桁など）。 */
 interface Unit {
@@ -144,6 +222,7 @@ const SLUR_CLASS = new Set(["vf-curve", "vf-stavetie"]);
 const STAFF_CLASS = new Set(["vf-stave"]);
 const LABEL_CLASS = new Set(["vf-stavesection"]);
 const FINGERING_CLASS = new Set(["osmd-fingering"]);
+const MEASURE_NUMBER_CLASS = new Set(["osmd-measure-number"]);
 const FIXED_CLASS = new Set(["vf-stavebarline", "vf-clef", "vf-keysignature", "vf-timesignature", "vf-brace", "vf-bracket", "vf-connector"]);
 
 /** 輪郭（と穴）を、高さ z の平らな面にして unit に足す。SVG は y が下向きなので反転する。 */
@@ -200,7 +279,7 @@ interface Label {
   /** 基準の点（左端、ベースライン）。y は上向き。 */
   x: number;
   y: number;
-  fingering: boolean;
+  layer: TextLayer;
 }
 
 /** SVG の文字の大きさ（"15px"、"10pt" など）を、SVG の単位にする。 */
@@ -258,7 +337,8 @@ function buildLabels(svg: SVGSVGElement): { labels: Label[]; atlas: HTMLCanvasEl
     const width = glyph.right - pad / TEXT_SCALE;
     if (anchor === "middle") x -= width / 2;
     else if (anchor === "end") x -= width;
-    labels.push({ glyph, x, y: -y, fingering: ancestorClass(el, FINGERING_CLASS) !== null });
+    const layer: TextLayer = ancestorClass(el, FINGERING_CLASS) ? "fingerings" : ancestorClass(el, MEASURE_NUMBER_CLASS) ? "measureNumbers" : "labels";
+    labels.push({ glyph, x, y: -y, layer });
   }
   if (labels.length === 0) return { labels, atlas: undefined };
   canvas.width = ATLAS_WIDTH;
@@ -276,17 +356,21 @@ interface Built {
   chunks: THREE.BufferGeometry[];
   /** 表示を切り替える層の図形（練習番号の枠、描き足した記号）。 */
   layerChunks: { layer: Score3DLayer; geometry: THREE.BufferGeometry }[];
-  /** 文字（練習番号、強弱、速度など）と、運指。画像を貼った四角。 */
-  labelText: THREE.BufferGeometry | undefined;
-  fingeringText: THREE.BufferGeometry | undefined;
+  /** 文字（練習番号、強弱、速度など）、運指、小節番号。画像を貼った四角。 */
+  texts: { layer: TextLayer; geometry: THREE.BufferGeometry }[];
   atlas: HTMLCanvasElement | undefined;
-  /** 音符の SVG の id → 音符の位置（x）。 */
+  /** 音符の SVG の id → 音符の位置（道のり）。 */
   noteX: Map<string, number>;
   bounds: THREE.Box3;
 }
 
-/** OSMD が描いた SVG を、頂点データにする。 */
-function buildGeometry(svg: SVGSVGElement): Built {
+/** OSMD が描いた SVG を、頂点データにする。rows は段の一覧（図形の道のりを決めるのに使う）。 */
+function buildGeometry(svg: SVGSVGElement, rows: Row[]): Built {
+  /** y にある図形の、x から道のりへのずれ。 */
+  const shiftAt = (y: number): number => {
+    const row = rowAt(rows, y);
+    return row.offset - row.startX;
+  };
   // OSMD は、隠す図形を透明な色（#12345600）で描く。SVGLoader が読めない色なので、「塗らない」に直しておく。
   const { paths } = new SVGLoader().parse(new XMLSerializer().serializeToString(svg).replace(/#12345600/gi, "none"));
   const units = new Map<string, Unit>();
@@ -341,13 +425,20 @@ function buildGeometry(svg: SVGSVGElement): Built {
   }
 
   // 最初の音符より左にあるもの（速度記号の音符など）は、最初から通り過ぎていることになるので、消さずに残す。
+  // 道のりで比べる（段で並べたとき、2 段目から後のものを巻き込まないように）。
   let firstNoteX = Infinity;
   for (const [key, unit] of units) {
-    if (!key.startsWith("#") && unit.headMin <= unit.headMax) firstNoteX = Math.min(firstNoteX, unit.headMin);
+    if (key.startsWith("#") || unit.headMin > unit.headMax) continue;
+    let minY = Infinity, maxY = -Infinity;
+    for (let i = 1; i < unit.positions.length; i += 3) {
+      minY = Math.min(minY, unit.positions[i]);
+      maxY = Math.max(maxY, unit.positions[i]);
+    }
+    firstNoteX = Math.min(firstNoteX, unit.headMin + shiftAt((minY + maxY) / 2));
   }
 
   // まとまりごとに、頂点と、回転や縮小の中心（pivot）をためる。
-  const chunks = new Map<string, { layer: Score3DLayer | undefined; positions: number[]; pivots: number[]; indices: number[] }>();
+  const chunks = new Map<string, { layer: Score3DLayer | undefined; positions: number[]; pivots: number[]; shifts: number[]; indices: number[] }>();
   /** 音符の中心（x の順に並べる）。運指の数字を、近くの音符と一緒に動かすのに使う。 */
   const noteCenters: { x: number; y: number }[] = [];
   const centers = new Map<string, { x: number; y: number }>();
@@ -365,28 +456,30 @@ function buildGeometry(svg: SVGSVGElement): Built {
       maxY = Math.max(maxY, unit.positions[i + 1]);
     }
     bounds.expandByPoint(point.set(minX, minY, 0)).expandByPoint(point.set(maxX, maxY, 0));
-    let kind = unit.kind;
-    if (kind === KIND_WIPE && maxX < firstNoteX) kind = KIND_FIXED;
-    if (kind === KIND_WIPE && maxX - minX < WIPE_MIN_WIDTH) kind = KIND_FLOAT;
     // 描き足した記号は、付いている音符の中心で動かす（units は足した順に並ぶので、音符が先に来る）。
     const parent = unit.parent === undefined ? undefined : centers.get(unit.parent);
     const centerX = parent ? parent.x : unit.headMin <= unit.headMax ? (unit.headMin + unit.headMax) / 2 : (minX + maxX) / 2;
     const centerY = parent ? parent.y : (minY + maxY) / 2;
     const centerZ = HEIGHT[unit.kind];
+    const shift = shiftAt(centerY);
+    let kind = unit.kind;
+    if (kind === KIND_WIPE && maxX + shift < firstNoteX) kind = KIND_FIXED;
+    if (kind === KIND_WIPE && maxX - minX < WIPE_MIN_WIDTH) kind = KIND_FLOAT;
     centers.set(key, { x: centerX, y: centerY });
     if (unit.kind === KIND_NOTE && unit.parent === undefined) {
-      noteX.set(key, centerX);
+      noteX.set(key, centerX + shift);
       noteCenters.push({ x: centerX, y: centerY });
     }
 
-    const index = `${Math.floor(centerX / CHUNK_WIDTH)}|${unit.layer ?? ""}`;
+    const index = `${Math.floor((centerX + shift) / CHUNK_WIDTH)}|${unit.layer ?? ""}`;
     let chunk = chunks.get(index);
-    if (!chunk) chunks.set(index, (chunk = { layer: unit.layer, positions: [], pivots: [], indices: [] }));
+    if (!chunk) chunks.set(index, (chunk = { layer: unit.layer, positions: [], pivots: [], shifts: [], indices: [] }));
     const base = chunk.positions.length / 3;
     for (let i = 0; i < unit.positions.length; i += 3) {
       chunk.positions.push(unit.positions[i], unit.positions[i + 1], unit.positions[i + 2]);
       // 横に長いものは、頂点ごとに、その頂点の真横（図形の高さの中央）へ向かって縮む。
       chunk.pivots.push(kind === KIND_WIPE ? unit.positions[i] : centerX, centerY, centerZ, kind);
+      chunk.shifts.push(shift);
     }
     for (const i of unit.indices) chunk.indices.push(base + i);
   }
@@ -394,14 +487,15 @@ function buildGeometry(svg: SVGSVGElement): Built {
   // 文字。運指は近くの音符と一緒に動かし、ほかの文字は小さい記号と同じように消す。
   noteCenters.sort((a, b) => a.x - b.x);
   const { labels, atlas } = buildLabels(svg);
-  const textData = [false, true].map(() => ({ positions: [] as number[], pivots: [] as number[], uvs: [] as number[], indices: [] as number[] }));
+  const textData = TEXT_LAYERS.map(() => ({ positions: [] as number[], pivots: [] as number[], shifts: [] as number[], uvs: [] as number[], indices: [] as number[] }));
   for (const label of labels) {
     const glyph = label.glyph;
     const x0 = label.x - glyph.left, x1 = label.x + glyph.right;
     const y0 = label.y - glyph.descent, y1 = label.y + glyph.ascent;
     let pivotX = (x0 + x1) / 2, pivotY = (y0 + y1) / 2;
-    let kind = x1 < firstNoteX ? KIND_FIXED : KIND_FLOAT;
-    if (label.fingering) {
+    // 小節番号は消さない。
+    let kind = label.layer === "measureNumbers" || x1 + shiftAt(pivotY) < firstNoteX ? KIND_FIXED : KIND_FLOAT;
+    if (label.layer === "fingerings") {
       // 左右に近い音符のうち、いちばん近いもの。
       let lo = 0, hi = noteCenters.length;
       while (lo < hi) {
@@ -425,24 +519,30 @@ function buildGeometry(svg: SVGSVGElement): Built {
       }
     }
     bounds.expandByPoint(point.set(x0, y0, 0)).expandByPoint(point.set(x1, y1, 0));
-    const data = textData[label.fingering ? 1 : 0];
+    const data = textData[TEXT_LAYERS.indexOf(label.layer)];
     const base = data.positions.length / 3;
     const u0 = glyph.u / ATLAS_WIDTH, u1 = (glyph.u + glyph.w) / ATLAS_WIDTH;
     const height = atlas?.height ?? 1;
     const v0 = 1 - (glyph.v + glyph.h) / height, v1 = 1 - glyph.v / height;
     data.positions.push(x0, y0, TEXT_HEIGHT, x1, y0, TEXT_HEIGHT, x1, y1, TEXT_HEIGHT, x0, y1, TEXT_HEIGHT);
     data.uvs.push(u0, v0, u1, v0, u1, v1, u0, v1);
-    for (let i = 0; i < 4; i++) data.pivots.push(pivotX, pivotY, HEIGHT[KIND_NOTE], kind);
+    const shift = shiftAt(pivotY);
+    for (let i = 0; i < 4; i++) {
+      data.pivots.push(pivotX, pivotY, HEIGHT[KIND_NOTE], kind);
+      data.shifts.push(shift);
+    }
     data.indices.push(base, base + 1, base + 2, base, base + 2, base + 3);
   }
-  const [labelText, fingeringText] = textData.map((data) => {
-    if (data.indices.length === 0) return undefined;
+  const texts: Built["texts"] = [];
+  textData.forEach((data, i) => {
+    if (data.indices.length === 0) return;
     const geometry = new THREE.BufferGeometry();
     geometry.setAttribute("position", new THREE.Float32BufferAttribute(data.positions, 3));
     geometry.setAttribute("aPivot", new THREE.Float32BufferAttribute(data.pivots, 4));
+    geometry.setAttribute("aShift", new THREE.Float32BufferAttribute(data.shifts, 1));
     geometry.setAttribute("uv", new THREE.Float32BufferAttribute(data.uvs, 2));
     geometry.setIndex(new THREE.Uint32BufferAttribute(data.indices, 1));
-    return geometry;
+    texts.push({ layer: TEXT_LAYERS[i], geometry });
   });
 
   const geometries: THREE.BufferGeometry[] = [];
@@ -451,6 +551,7 @@ function buildGeometry(svg: SVGSVGElement): Built {
     const geometry = new THREE.BufferGeometry();
     geometry.setAttribute("position", new THREE.Float32BufferAttribute(chunk.positions, 3));
     geometry.setAttribute("aPivot", new THREE.Float32BufferAttribute(chunk.pivots, 4));
+    geometry.setAttribute("aShift", new THREE.Float32BufferAttribute(chunk.shifts, 1));
     geometry.setIndex(new THREE.Uint32BufferAttribute(chunk.indices, 1));
     geometry.computeBoundingSphere();
     // 消えていく音符は元の位置から浮き上がったり落ちたりするので、描く／描かないの判定の範囲を広げておく。
@@ -458,11 +559,13 @@ function buildGeometry(svg: SVGSVGElement): Built {
     if (chunk.layer) layerChunks.push({ layer: chunk.layer, geometry });
     else geometries.push(geometry);
   }
-  return { chunks: geometries, layerChunks, labelText, fingeringText, atlas, noteX, bounds };
+  return { chunks: geometries, layerChunks, texts, atlas, noteX, bounds };
 }
 
 const VERTEX_SHADER = /* glsl */ `
   attribute vec4 aPivot;
+  // x から道のり（段をつないだ 1 本の長さ）へのずれ。
+  attribute float aShift;
   uniform float uPlay;
   uniform float uEffect;
   varying float vDepth;
@@ -490,7 +593,7 @@ const VERTEX_SHADER = /* glsl */ `
     float dim = 0.0;
     if (kind > 1.5) {
       // 再生位置がどれだけ先へ進んだか。通った瞬間に光り、少し進んでから消え始める。
-      float d = uPlay - aPivot.x;
+      float d = uPlay - (aPivot.x + aShift);
       glow = d < 0.0 ? exp(-d * d / 36.0) : exp(-d / 30.0);
       bool isNote = kind > 2.5;
       float r1 = hash(aPivot.xy);
@@ -602,7 +705,7 @@ export class Score3D {
   private readonly layerMeshes: { layer: Score3DLayer; mesh: THREE.Mesh }[] = [];
   private readonly hiddenLayers = new Set<Score3DLayer>();
   private atlas: THREE.CanvasTexture | undefined;
-  /** 1 段の横長の楽譜を描くための、画面には見せない OSMD。 */
+  /** 3D 用の楽譜を描くための、画面には見せない OSMD。 */
   private readonly layoutHost: HTMLDivElement;
   private layout: OpenSheetMusicDisplay | undefined;
 
@@ -611,19 +714,31 @@ export class Score3D {
   private lastFrame = 0;
   /** 1 秒に描く回数の上限。0 は上限なし（画面の更新に合わせる）。 */
   private fpsLimit = 60;
-  /** 再生時刻 → 楽譜の x。stepTimes[i] の時刻に stepX[i] にいて、次の位置か小節の終わり（stepNextX[i]）へ進む。 */
+  /** 再生時刻 → 楽譜の上の道のり。stepTimes[i] の時刻に stepX[i] にいて、次の位置か小節の終わり（stepNextX[i]）へ進む。 */
   private stepTimes: number[] = [];
   private stepX: number[] = [];
   private stepNextX: number[] = [];
   private totalTime = 0;
-  /** 楽譜の上下の中央と高さ、左右の端。 */
-  private centerY = 0;
-  private height = 100;
+  /** 楽譜の並べ方と、いま表示している楽譜（並べ方や幅が変わったときに作り直すのに使う）。 */
+  private mode: Score3DLayout = "flow";
+  private source: { content: string | Blob; name: string; steps: Step[]; totalTime: number } | undefined;
+  /** 図形を作る処理は 1 つずつ順に進める。途中で次の依頼が来たら、古いものはやめる。 */
+  private loadQueue: Promise<void> = Promise.resolve();
+  private loadSerial = 0;
+  private relayoutTimer = 0;
+  /** 段で並べたときの、段の幅（画面の幅から決める）。 */
+  private rowsWidth = 0;
+  /** 段の一覧。1 段の横長では 1 つだけ。 */
+  private rows: Row[] = [];
+  /** 楽譜の範囲。 */
+  private readonly bounds = new THREE.Box3();
   /** カメラの既定の距離。 */
   private distance = 400;
-  /** 前の画面更新での再生位置（x）と、表示上のずれ。再生位置が飛んだとき、ずれを残して少しずつ追いつかせる。 */
+  /** 前の画面更新での再生位置（道のり）と、表示上のずれ。再生位置が飛んだとき、ずれを残して少しずつ追いつかせる。 */
   private lastTargetX = 0;
   private lag = 0;
+  /** 段で並べたときの、カメラの高さ（いまの段に合わせて、少しずつ動かす）。 */
+  private scrollY = 0;
 
   /**
    * @param container 描画先。大きさはこの要素に合わせる。
@@ -706,8 +821,39 @@ export class Score3D {
   }
 
   /** 楽譜を読み込んで、3D 表示の図形を作る。steps は表示用の楽譜から作った演奏位置の列（src/score.ts）。 */
-  async load(content: string | Blob, name: string, steps: Step[], totalTime: number): Promise<void> {
-    this.clear();
+  load(content: string | Blob, name: string, steps: Step[], totalTime: number): Promise<void> {
+    this.source = { content, name, steps, totalTime };
+    return this.rebuild();
+  }
+
+  /** 楽譜の並べ方を選ぶ。表示している楽譜があれば、作り直す。 */
+  setLayout(mode: Score3DLayout): void {
+    if (this.mode === mode) return;
+    this.mode = mode;
+    if (this.source) this.rebuild().catch((error) => console.error(error));
+  }
+
+  /** いまの楽譜の図形を、いまの並べ方と幅で作り直す。 */
+  private rebuild(): Promise<void> {
+    const serial = ++this.loadSerial;
+    const run = this.loadQueue.then(async () => {
+      if (serial === this.loadSerial && this.source) await this.build(this.source);
+    });
+    this.loadQueue = run.catch(() => undefined);
+    return run;
+  }
+
+  /** 段で並べるときの段の幅（SVG の単位）。画面の幅に合わせる。 */
+  private wantedRowsWidth(): number {
+    const width = this.container.clientWidth || 1200;
+    return Math.round(Math.min(ROWS_MAX_WIDTH, Math.max(ROWS_MIN_WIDTH, width / ROWS_SCALE)));
+  }
+
+  private async build({ content, name, steps, totalTime }: NonNullable<Score3D["source"]>): Promise<void> {
+    this.clearScene();
+    const paged = this.mode === "rows";
+    this.rowsWidth = this.wantedRowsWidth();
+    this.layoutHost.style.width = `${paged ? this.rowsWidth : 1200}px`;
     const layout = (this.layout ??= new OpenSheetMusicDisplay(this.layoutHost, {
       backend: "svg",
       autoResize: false,
@@ -717,19 +863,23 @@ export class Score3D {
       drawLyricist: false,
       drawCredits: false,
       drawPartNames: false,
-      drawMeasureNumbers: false,
-      renderSingleHorizontalStaffline: true,
+      drawMeasureNumbers: true,
+      renderSingleHorizontalStaffline: !paged,
     }));
     // OSMD は、段の幅が既定の上限（canvas の制限の 32767 px）を超えると改行する。SVG には制限がないので、上限を外す。
-    layout.EngravingRules.SheetMaximumWidth = 1e9;
+    if (!paged) layout.EngravingRules.SheetMaximumWidth = 1e9;
     await layout.load(content, name);
     layout.render();
     drawScoreMarks(layout, this.layoutHost);
     const svg = this.layoutHost.querySelector("svg");
     if (!svg) throw new Error("楽譜の SVG がありません");
-    const built = buildGeometry(svg);
+    // 1 段の横長では、段は 1 つ（上下の位置と高さは、図形を作ってから入れる）。
+    const flowRow: Row = { startX: 0, offset: 0, below: -Infinity, centerY: 0, height: 0 };
+    let rows = paged ? systemRows(layout) : [flowRow];
+    if (rows.length === 0) rows = [flowRow];
+    const built = buildGeometry(svg, rows);
 
-    // 楽譜上の時刻 → x。その時刻の音符・休符のうち、いちばん左のもの。
+    // 楽譜上の時刻 → 道のり。その時刻の音符・休符のうち、いちばん前のもの。
     const xAt = new Map<number, number>();
     const measureEnds: number[] = [];
     const key = (time: number): number => Math.round(time * 1e6);
@@ -738,7 +888,8 @@ export class Score3D {
         if (!measure) continue;
         const box = measure.PositionAndShape;
         // OSMD の長さの単位は五線の線の間隔。SVG ではその 10 倍。
-        measureEnds.push((box.AbsolutePosition.x + box.Size.width) * 10);
+        const row = rowAt(rows, -(box.AbsolutePosition.y * 10 + 20));
+        measureEnds.push((box.AbsolutePosition.x + box.Size.width) * 10 - row.startX + row.offset);
         for (const entry of measure.staffEntries) {
           const time = key(entry.getAbsoluteTimestamp().RealValue);
           for (const voiceEntry of entry.graphicalVoiceEntries) {
@@ -765,7 +916,7 @@ export class Score3D {
     for (let i = 0; i < this.stepX.length; i++) {
       if (Number.isNaN(this.stepX[i])) this.stepX[i] = i > 0 ? this.stepX[i - 1] : min.x;
     }
-    // 次の位置が左にある（反復で戻る、曲の終わり）ときは、いまの小節の終わりへ進む。
+    // 次の位置が前にある（反復で戻る、曲の終わり）ときは、いまの小節の終わりへ進む。
     this.stepNextX = this.stepX.map((x, i) => {
       const next = this.stepX[i + 1];
       if (next !== undefined && next > x) return next;
@@ -789,26 +940,43 @@ export class Score3D {
       this.atlas = new THREE.CanvasTexture(built.atlas);
       this.atlas.anisotropy = this.renderer.capabilities.getMaxAnisotropy();
       this.textMaterial.uniforms.uAtlas.value = this.atlas;
-      for (const [geometry, layer] of [[built.labelText, "labels"], [built.fingeringText, "fingerings"]] as const) {
-        if (!geometry) continue;
+      for (const { geometry, layer } of built.texts) {
         // 文字は曲の全体で 1 つにまとめてあるので、画面の外かどうかの判定はしない。板（再生位置）より後に描く。
         const mesh = add(geometry, this.textMaterial, layer);
         mesh.frustumCulled = false;
         mesh.renderOrder = 2;
       }
     }
-    this.centerY = (min.y + max.y) / 2;
-    this.height = Math.max(60, max.y - min.y);
-    const margin = 60;
-    this.gate.scale.set(70, this.height + margin * 1.4, 1);
+    if (!paged) {
+      flowRow.centerY = (min.y + max.y) / 2;
+      flowRow.height = Math.max(60, max.y - min.y);
+    }
+    this.rows = rows;
+    this.bounds.copy(built.bounds);
     this.gate.visible = true;
-    this.gateFront.scale.set(30, this.height + margin * 1.4, 1);
     this.gateFront.visible = true;
 
-    // 楽譜の高さが画面に収まる距離。1 段だけの楽譜では近づきすぎるので、下限を置く。
-    // 斜めから見ると手前側が大きく見えるので、そのぶん離す。
-    const fit = ((this.height / 2 + margin) / Math.tan(THREE.MathUtils.degToRad(VERTICAL_FOV / 2))) * 1.2;
-    this.distance = Math.max(fit, 430);
+    this.fitDistance();
+    this.lastTargetX = this.playX(this.getTime());
+    this.lag = 0;
+    this.scrollY = this.scrollTarget(this.locate(this.lastTargetX).row);
+    this.resetView();
+    this.update(0);
+  }
+
+  /** カメラの既定の距離を決める。 */
+  private fitDistance(): void {
+    const tan = Math.tan(THREE.MathUtils.degToRad(VERTICAL_FOV / 2));
+    if (this.mode === "rows") {
+      // 段の幅が画面の幅に収まる距離。
+      const width = this.bounds.max.x - this.bounds.min.x;
+      this.distance = Math.max((width / 2 + ROWS_MARGIN) / (tan * Math.max(0.1, this.camera.aspect)), 200);
+    } else {
+      // 楽譜の高さが画面に収まる距離。1 段だけの楽譜では近づきすぎるので、下限を置く。
+      // 視点を回して斜めから見ると手前側が大きく見えるので、そのぶん離す。
+      const fit = ((this.rows[0].height / 2 + GATE_MARGIN) / tan) * 1.2;
+      this.distance = Math.max(fit, 430);
+    }
     this.controls.minDistance = 60;
     this.controls.maxDistance = this.distance * 5;
     const fogNear = this.distance * 1.6;
@@ -817,14 +985,17 @@ export class Score3D {
     this.material.uniforms.uFogFar.value = fogFar;
     this.camera.far = fogFar * 1.5;
     this.camera.updateProjectionMatrix();
-    this.lastTargetX = this.playX(this.getTime());
-    this.lag = 0;
-    this.resetView();
-    this.render();
   }
 
   /** 読み込んだ楽譜を捨てる。 */
   clear(): void {
+    this.source = undefined;
+    this.loadSerial++;
+    this.clearScene();
+  }
+
+  /** 図形を片付ける（楽譜そのものは覚えておく）。 */
+  private clearScene(): void {
     for (const mesh of this.meshes) {
       this.scene.remove(mesh);
       mesh.geometry.dispose();
@@ -901,21 +1072,45 @@ export class Score3D {
     this.fpsLimit = Math.max(0, limit);
   }
 
-  /** 視点を既定の位置（再生位置の少し左手前から、先のほうを斜めに見る）に戻す。 */
+  /**
+   * 視点を既定の位置（正面）に戻す。
+   * 1 段の横長では、再生位置を画面の中央より左に置いて、先のほうを広く見せる。段で並べたときは、段の幅の中央から見る。
+   */
   resetView(): void {
-    const yaw = THREE.MathUtils.degToRad(24);
-    const pitch = THREE.MathUtils.degToRad(7);
-    const x = this.lastTargetX + this.lag;
-    this.controls.target.set(x + this.distance * 0.3, this.centerY, 0);
-    this.camera.position.set(
-      this.controls.target.x - Math.sin(yaw) * Math.cos(pitch) * this.distance,
-      this.centerY + Math.sin(pitch) * this.distance,
-      Math.cos(yaw) * Math.cos(pitch) * this.distance,
-    );
+    if (this.rows.length === 0) return;
+    if (this.mode === "rows") {
+      this.controls.target.set((this.bounds.min.x + this.bounds.max.x) / 2, this.scrollY, 0);
+    } else {
+      const { x, row } = this.locate(this.lastTargetX + this.lag);
+      this.controls.target.set(x + this.distance * 0.3, row.centerY, 0);
+    }
+    this.camera.position.set(this.controls.target.x, this.controls.target.y, this.distance);
     this.controls.update();
   }
 
-  /** 再生時刻（秒）での、楽譜の上の x。演奏位置の間は、時間で等分して進む。 */
+  /** 道のりから、段と、その段の中の x を求める。 */
+  private locate(distance: number): { x: number; row: Row } {
+    let row = this.rows[0];
+    for (const candidate of this.rows) {
+      if (candidate.offset > distance) break;
+      row = candidate;
+    }
+    return { x: distance - row.offset + row.startX, row };
+  }
+
+  /** 段で並べたとき、その段を演奏している間のカメラの高さ。いまの段を画面の上寄りに置いて、先の段を下に見せる。 */
+  private scrollTarget(row: Row): number {
+    const visible = 2 * this.distance * Math.tan(THREE.MathUtils.degToRad(VERTICAL_FOV / 2));
+    const top = this.bounds.max.y + ROWS_MARGIN;
+    const bottom = this.bounds.min.y - ROWS_MARGIN;
+    // 全体が画面に収まるなら、動かさない。
+    if (top - bottom <= visible) return (top + bottom) / 2;
+    const y = row.centerY + row.height / 2 + Math.max(70, visible * 0.16) - visible / 2;
+    // 楽譜の上端より上、下端より下は見せない。
+    return Math.min(top - visible / 2, Math.max(bottom + visible / 2, y));
+  }
+
+  /** 再生時刻（秒）での、楽譜の上の道のり。演奏位置の間は、時間で等分して進む。 */
   private playX(seconds: number): number {
     const times = this.stepTimes;
     if (times.length === 0) return 0;
@@ -943,15 +1138,26 @@ export class Score3D {
       this.lastTargetX = targetX;
       this.lag *= Math.exp(-Math.min(dt, 0.1) / 0.12);
       if (Math.abs(this.lag) < 0.01) this.lag = 0;
-      const x = targetX + this.lag;
-      this.material.uniforms.uPlay.value = x;
-      this.gate.position.set(x, this.centerY, 20);
-      this.gateFront.position.set(x, this.centerY, 0.5);
+      this.material.uniforms.uPlay.value = targetX + this.lag;
+      const { x, row } = this.locate(targetX + this.lag);
+      const gateHeight = row.height + GATE_MARGIN * 1.4;
+      this.gate.position.set(x, row.centerY, 20);
+      this.gate.scale.set(70, gateHeight, 1);
+      this.gateFront.position.set(x, row.centerY, 0.5);
+      this.gateFront.scale.set(30, gateHeight, 1);
       this.gate.material.uniforms.uTime.value = window.performance.now() / 1000;
       // カメラと注視点を、再生位置と一緒に動かす（ドラッグで変えた向きと距離は保つ）。
-      const shift = x + this.distance * 0.3 - this.controls.target.x;
-      this.controls.target.x += shift;
-      this.camera.position.x += shift;
+      if (this.mode === "rows") {
+        // 段が変わると行き先が 1 段ぶん変わるので、そこへなめらかに寄せる。左右には動かさない。
+        this.scrollY += (this.scrollTarget(row) - this.scrollY) * (1 - Math.exp(-Math.min(dt, 0.1) / 0.22));
+        const shift = this.scrollY - this.controls.target.y;
+        this.controls.target.y += shift;
+        this.camera.position.y += shift;
+      } else {
+        const shift = x + this.distance * 0.3 - this.controls.target.x;
+        this.controls.target.x += shift;
+        this.camera.position.x += shift;
+      }
     }
     this.controls.update();
     this.render();
@@ -964,6 +1170,20 @@ export class Score3D {
     this.renderer.setSize(width, height, false);
     this.camera.aspect = width / height;
     this.camera.updateProjectionMatrix();
+    if (this.mode === "rows" && this.hasScore) {
+      // 画面の形が変わると、段の幅が収まる距離も変わる。幅が変わったら、少し待ってから折り返しをやり直す。
+      this.fitDistance();
+      this.scrollY = this.scrollTarget(this.locate(this.lastTargetX + this.lag).row);
+      this.resetView();
+      window.clearTimeout(this.relayoutTimer);
+      if (Math.abs(this.wantedRowsWidth() - this.rowsWidth) > 20) {
+        this.relayoutTimer = window.setTimeout(() => {
+          if (this.mode === "rows" && this.source && Math.abs(this.wantedRowsWidth() - this.rowsWidth) > 20) {
+            this.rebuild().catch((error) => console.error(error));
+          }
+        }, 300);
+      }
+    }
     this.render();
   }
 
