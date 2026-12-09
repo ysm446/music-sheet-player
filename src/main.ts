@@ -482,7 +482,9 @@ function renderParts(perf: Performance, scoreName: string, partSounds: string[])
       icon.setAttribute("aria-hidden", "true");
       const glyph = document.createElementNS(svgNS, "use");
       const showInstrument = (engine: Engine | "drum") => {
-        glyph.setAttribute("href", "#instrument-" + engine.replace(/2$/, ""));
+        // アイコンは楽器ごとに 1 つ。どのモデルでも、その楽器の最初のモデルの名前で引く。
+        const found = engine === "drum" ? undefined : findEngine(engine);
+        glyph.setAttribute("href", "#instrument-" + (found ? INSTRUMENTS[found.instrument].models[0] : engine));
       };
       showInstrument(part.isDrum ? "drum" : initialEngine);
       icon.append(glyph);
