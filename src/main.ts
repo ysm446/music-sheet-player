@@ -435,7 +435,11 @@ function updateButtons(): void {
   playButton.disabled = !ready;
   stopButton.disabled = !ready;
   seekInput.disabled = !ready;
-  playButton.textContent = player.isPlaying ? "❚❚ 一時停止" : "▶ 再生";
+  // アイコンは再生と一時停止の両方を置いておき、クラスで切り替える（src/style.css）。
+  const label = player.isPlaying ? "一時停止" : "再生";
+  playButton.classList.toggle("playing", player.isPlaying);
+  playButton.title = label;
+  playButton.setAttribute("aria-label", label);
 }
 
 // ---- パートごとの音源 ----

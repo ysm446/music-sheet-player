@@ -7,8 +7,20 @@
   </head>
   <body>
     <header class="toolbar">
-      <button id="play" type="button" disabled>▶ 再生</button>
-      <button id="stop" type="button" disabled>■ 停止</button>
+      <button id="play" type="button" class="icon transport" title="再生" aria-label="再生" disabled>
+        <svg class="icon-play" viewBox="0 0 24 24" width="18" height="18" fill="currentColor" aria-hidden="true">
+          <path d="M7 4.5v15a1 1 0 0 0 1.5.86l12.5-7.5a1 1 0 0 0 0-1.72L8.5 3.64A1 1 0 0 0 7 4.5z" />
+        </svg>
+        <svg class="icon-pause" viewBox="0 0 24 24" width="18" height="18" fill="currentColor" aria-hidden="true">
+          <rect x="5.5" y="4" width="4.5" height="16" rx="1" />
+          <rect x="14" y="4" width="4.5" height="16" rx="1" />
+        </svg>
+      </button>
+      <button id="stop" type="button" class="icon transport" title="停止" aria-label="停止" disabled>
+        <svg viewBox="0 0 24 24" width="18" height="18" fill="currentColor" aria-hidden="true">
+          <rect x="5.5" y="5.5" width="13" height="13" rx="1.5" />
+        </svg>
+      </button>
       <input id="seek" type="range" min="0" max="1" step="0.01" value="0" disabled />
       <span id="time" class="time">0:00 / 0:00</span>
       <label class="tempo" title="曲頭のテンポを基準に変更します。曲中のテンポ変化は同じ比率で速く／遅くなります">
