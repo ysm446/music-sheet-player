@@ -291,22 +291,28 @@ function updateButtons(): void {
 
 /**
  * 楽器（カテゴリ）と、その楽器のモデル（音源）。パートの欄では、楽器とモデルを別々のプルダウンで選ぶ。
- * モデルの並びは「標準」「改良版」の順にそろえ、楽器を切り替えたときは同じ位置のモデルを選ぶ。
+ * モデルは古い順に並べ、並び順から「Ver.1」「Ver.2」…と表示する（modelLabel）。新しいモデルは末尾に足す。
+ * 楽器を切り替えたときは同じ番号のモデルを選び、その楽器になければ最新のモデルを選ぶ。
  */
-const INSTRUMENTS: { label: string; models: { engine: Engine; label: string }[] }[] = [
-  { label: "ピアノ", models: [{ engine: "piano", label: "標準" }, { engine: "piano2", label: "改良版" }] },
-  { label: "バイオリン", models: [{ engine: "violin", label: "標準" }, { engine: "violin2", label: "改良版" }] },
-  { label: "ビオラ", models: [{ engine: "viola", label: "標準" }, { engine: "viola2", label: "改良版" }] },
-  { label: "チェロ", models: [{ engine: "cello", label: "標準" }, { engine: "cello2", label: "改良版" }] },
-  { label: "コントラバス", models: [{ engine: "contrabass", label: "標準" }, { engine: "contrabass2", label: "改良版" }] },
-  { label: "チェンバロ", models: [{ engine: "harpsichord", label: "標準" }, { engine: "harpsichord2", label: "改良版" }] },
-  { label: "フルート", models: [{ engine: "flute", label: "標準" }] },
+const INSTRUMENTS: { label: string; models: Engine[] }[] = [
+  { label: "ピアノ", models: ["piano", "piano2"] },
+  { label: "バイオリン", models: ["violin", "violin2"] },
+  { label: "ビオラ", models: ["viola", "viola2"] },
+  { label: "チェロ", models: ["cello", "cello2"] },
+  { label: "コントラバス", models: ["contrabass", "contrabass2"] },
+  { label: "チェンバロ", models: ["harpsichord", "harpsichord2"] },
+  { label: "フルート", models: ["flute"] },
 ];
+
+/** モデルの表示名（model は 0 から数えた番号）。 */
+function modelLabel(model: number): string {
+  return `Ver.${model + 1}`;
+}
 
 /** 音源から、その楽器の番号（INSTRUMENTS の位置）とモデルの番号を引く。 */
 function findEngine(engine: string): { instrument: number; model: number } | undefined {
   for (const [instrument, { models }] of INSTRUMENTS.entries()) {
-    const model = models.findIndex((m) => m.engine === engine);
+    const model = models.indexOf(engine as Engine);
     if (model >= 0) return { instrument, model };
   }
   return undefined;
@@ -496,8 +502,8 @@ function renderParts(perf: Performance, scoreName: string, partSounds: string[])
         let currentEngine: Engine = initialEngine;
         const fillModels = (instrument: number, model: number) => {
           const { models } = INSTRUMENTS[instrument];
-          modelSelect.replaceChildren(...models.map((m) => new Option(m.label, m.engine)));
-          modelSelect.value = models[Math.min(model, models.length - 1)].engine;
+          modelSelect.replaceChildren(...models.map((engine, i) => new Option(modelLabel(i), engine)));
+          modelSelect.value = models[Math.min(model, models.length - 1)];
           modelSelect.disabled = models.length < 2;
         };
         const initial = findEngine(initialEngine) ?? { instrument: 0, model: 0 };
@@ -516,7 +522,7 @@ function renderParts(perf: Performance, scoreName: string, partSounds: string[])
           updateVisual();
         };
         instrumentSelect.addEventListener("change", () => {
-          // 楽器を切り替えたら、いま選んでいるのと同じ位置のモデル（改良版なら改良版）にする。なければ標準。
+          // 楽器を切り替えたら、いま選んでいるのと同じ番号のモデル（Ver.2 なら Ver.2）にする。なければその楽器の最新のモデル。
           fillModels(Number(instrumentSelect.value), findEngine(currentEngine)?.model ?? 0);
           changeEngine();
         });
