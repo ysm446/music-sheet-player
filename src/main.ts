@@ -67,8 +67,128 @@ let performance: Performance | undefined;
 
 /** 楽譜を描く。OSMD が描かない記号（スピッカートの印など）は、描くたびに描き足す。 */
 function renderScore(): void {
+  applyScoreLayout2d();
   osmd.render();
   drawScoreMarks(osmd, scoreEl);
+  if (layout2d === "spread") {
+    reattachCursor();
+    updateSpread(true);
+  }
+}
+
+// ---- 2D の楽譜の並べ方（縦にスクロール／見開き） ----
+
+const SCORE_2D_LAYOUTS = ["scroll", "spread"] as const;
+type Score2DLayout = (typeof SCORE_2D_LAYOUTS)[number];
+const isScore2DLayout = (value: string | null): value is Score2DLayout => (SCORE_2D_LAYOUTS as readonly string[]).includes(value ?? "");
+const LAYOUT_2D_KEY = "view-2d-layout";
+const PAGE_TURN_KEY = "spread-page-turn";
+/** 見開きの、楽譜の領域の端からの余白と、左右のページの間の幅（px）。src/style.css の #score.spread と合わせる。 */
+const SPREAD_PADDING = 16;
+const SPREAD_GAP = 16;
+const scoreWrap = $<HTMLElement>("score-wrap");
+const spreadPageLabel = $<HTMLDivElement>("spread-page");
+let layout2d: Score2DLayout = isScore2DLayout(settings.getItem(LAYOUT_2D_KEY)) ? (settings.getItem(LAYOUT_2D_KEY) as Score2DLayout) : "scroll";
+/** 見開きのめくり方。two: 2 ページずつ。one: 右のページへ進んだところで、そのページを左へ送る。 */
+let pageTurn: "two" | "one" = settings.getItem(PAGE_TURN_KEY) === "one" ? "one" : "two";
+/** 見開きで、いま左に見せているページの番号（1 から）。 */
+let spreadStart = 1;
+/** 見開きを最後に合わせたときの、再生位置のページ。これが変わったら、見せるページを合わせ直す。 */
+let spreadCursorPage = 0;
+/** いまのページの大きさ（px）。楽譜の領域の大きさが変わったら描き直す。 */
+let spreadPageSize = { width: 0, height: 0 };
+
+// OSMD の型では隠されている、ページの幅を固定する値。見開きでは、楽譜の要素の幅ではなく 1 ページの幅で組む。
+type OsmdLayoutWidth = { fixedLayoutWidth: number | undefined };
+
+/** 楽譜の領域に、左右に 2 ページ並べたときの 1 ページの大きさ。 */
+function spreadPageSizeFor(): { width: number; height: number } {
+  const width = Math.max(160, Math.floor((scoreWrap.clientWidth - SPREAD_PADDING * 2 - SPREAD_GAP) / 2));
+  const height = Math.max(160, Math.floor(scoreWrap.clientHeight - SPREAD_PADDING * 2));
+  return { width, height };
+}
+
+/** 描く前に、並べ方に合わせて OSMD のページの設定を決める。 */
+function applyScoreLayout2d(): void {
+  const spread = layout2d === "spread";
+  scoreWrap.classList.toggle("spread", spread);
+  scoreEl.classList.toggle("spread", spread);
+  spreadPageLabel.hidden = !spread;
+  osmd.FollowCursor = !spread;
+  if (spread) {
+    spreadPageSize = spreadPageSizeFor();
+    (osmd as unknown as OsmdLayoutWidth).fixedLayoutWidth = spreadPageSize.width;
+    osmd.setPageFormat(`${spreadPageSize.width}x${spreadPageSize.height}`);
+  } else {
+    (osmd as unknown as OsmdLayoutWidth).fixedLayoutWidth = undefined;
+    osmd.setPageFormat("Endless");
+  }
+}
+
+/** OSMD がページごとに作る要素。番号は 1 から。 */
+function pageElements(): Map<number, HTMLElement> {
+  const pages = new Map<number, HTMLElement>();
+  for (const el of scoreEl.querySelectorAll<HTMLElement>(":scope > [id^='osmdCanvasPage']")) {
+    pages.set(Number(el.id.slice("osmdCanvasPage".length)), el);
+  }
+  return pages;
+}
+
+/** 再生位置の印が入っているページの番号。印はそのページの要素の中に置かれる。 */
+function cursorPage(): number {
+  const id = osmd.cursor?.cursorElement?.parentElement?.id ?? "";
+  const match = /^osmdCanvasPage(\d+)$/.exec(id);
+  return match ? Number(match[1]) : 1;
+}
+
+/**
+ * 描き直すとページの要素が作り直され、再生位置の印が古いページに残ったままになる。
+ * OSMD は、印のページの番号が変わったときにしか入れ替えないので、番号を忘れさせて入れ直させる。
+ */
+function reattachCursor(): void {
+  const cursor = osmd.cursor as unknown as { currentPageNumber: number; cursorElement?: HTMLElement } | undefined;
+  if (!cursor?.cursorElement || cursor.cursorElement.isConnected) return;
+  cursor.currentPageNumber = 0;
+}
+
+/** 左に見せるページの番号として使える最大。 */
+function maxSpreadStart(total: number): number {
+  if (pageTurn === "one") return Math.max(1, total - 1);
+  return Math.max(1, total - ((total - 1) % 2));
+}
+
+/** 再生位置のページから、左に見せるページを決める。 */
+function spreadStartFor(page: number, total: number): number {
+  const start = pageTurn === "two" ? page - ((page - 1) % 2) : page;
+  return Math.min(Math.max(1, start), maxSpreadStart(total));
+}
+
+/** 見せる 2 ページ以外を隠す。force でなければ、再生位置のページが変わったときだけ合わせ直す（手でめくったページを保つ）。 */
+function updateSpread(force = false): void {
+  if (layout2d !== "spread") return;
+  const pages = pageElements();
+  const total = pages.size;
+  const page = cursorPage();
+  if (force || page !== spreadCursorPage) {
+    spreadCursorPage = page;
+    spreadStart = spreadStartFor(page, total);
+  }
+  spreadStart = Math.min(Math.max(1, spreadStart), maxSpreadStart(total));
+  const single = !pages.has(spreadStart + 1);
+  for (const [number, el] of pages) {
+    el.classList.toggle("spread-hidden", number !== spreadStart && number !== spreadStart + 1);
+    // 1 ページだけ見せるとき（最後のページ）は、中央に寄せずに左の位置に置く。右には 1 ページぶんの空きを残す。
+    el.style.marginRight = single && number === spreadStart ? `${spreadPageSize.width + SPREAD_GAP}px` : "";
+  }
+  const last = Math.min(total, spreadStart + 1);
+  spreadPageLabel.textContent = total === 0 ? "" : `${spreadStart === last ? spreadStart : `${spreadStart}–${last}`} / ${total} ページ`;
+}
+
+/** 見開きを手でめくる（direction: 1 で次、-1 で前）。再生位置のページが変わるまでは、めくったページのまま。 */
+function turnSpread(direction: 1 | -1): void {
+  if (layout2d !== "spread" || !performance) return;
+  spreadStart += direction * (pageTurn === "two" ? 2 : 1);
+  updateSpread();
 }
 let seeking = false;
 
@@ -267,6 +387,37 @@ window.api.onZoom((action) => {
   else if (action === "out") setZoom(zoom - ZOOM_STEP);
   else setZoom(1);
 });
+
+// ---- 2D の楽譜の左右の余白 ----
+// OSMD の PageLeftMargin / PageRightMargin で変える。単位は OSMD の 1 単位 = 表示倍率 100% で 10px なので、設定は px で持ち、10 で割って渡す。
+
+const DEFAULT_SCORE_MARGIN = 50;
+const SCORE_MARGINS: { id: string; storageKey: string; apply: (units: number) => void }[] = [
+  { id: "setting-margin-left", storageKey: "score-margin-left", apply: (units) => (osmd.EngravingRules.PageLeftMargin = units) },
+  { id: "setting-margin-right", storageKey: "score-margin-right", apply: (units) => (osmd.EngravingRules.PageRightMargin = units) },
+];
+const scoreMarginInputs: HTMLInputElement[] = [];
+for (const { id, storageKey, apply } of SCORE_MARGINS) {
+  const input = $<HTMLInputElement>(id);
+  const output = $<HTMLOutputElement>(id + "-value");
+  scoreMarginInputs.push(input);
+  const stored = settings.getItem(storageKey);
+  const saved = stored === null ? NaN : Number(stored);
+  const set = (px: number, save: boolean) => {
+    input.value = String(px);
+    output.value = `${input.valueAsNumber}px`;
+    apply(input.valueAsNumber / 10);
+    if (save) settings.setItem(storageKey, input.value);
+  };
+  set(Number.isFinite(saved) ? saved : DEFAULT_SCORE_MARGIN, false);
+  input.addEventListener("input", () => {
+    set(input.valueAsNumber, true);
+    if (performance) {
+      renderScore();
+      osmd.cursor.update();
+    }
+  });
+}
 
 function showMessage(text: string, isError = false): void {
   message.textContent = text;
@@ -594,6 +745,7 @@ async function updateView3d(): Promise<void> {
   view2dButton.setAttribute("aria-pressed", String(!view3d));
   view3dButton.setAttribute("aria-pressed", String(view3d));
   settingView3d.checked = view3d;
+  updateLayoutSelect();
   score3dEl.hidden = !view3d;
   score3d.setActive(view3d);
   if (!view3d) return;
@@ -630,19 +782,107 @@ view2dButton.addEventListener("click", () => setView3d(false));
 view3dButton.addEventListener("click", () => setView3d(true));
 settingView3d.addEventListener("change", () => setView3d(settingView3d.checked));
 
-/** 3D 表示での楽譜の並べ方（横に流れる／段で表示）。 */
+/**
+ * 楽譜の並べ方。ツールバーの 2D / 3D の右のプルダウンで選ぶ。中身は 2D / 3D で入れ替え、選んだものはそれぞれ覚えておく。
+ * 2D: 縦にスクロール／見開き。3D: 横に流れる／段で表示。
+ */
+const viewLayoutSelect = $<HTMLSelectElement>("view-layout");
+const LAYOUT_3D_KEY = "view-3d-layout";
+const isScore3DLayout = (value: string | null): value is Score3DLayout => (SCORE_3D_LAYOUTS as readonly string[]).includes(value ?? "");
+const LAYOUT_OPTIONS_2D: [Score2DLayout, string][] = [
+  ["scroll", "縦にスクロール"],
+  ["spread", "見開き"],
+];
+const LAYOUT_OPTIONS_3D: [Score3DLayout, string][] = [
+  ["flow", "横に流れる"],
+  ["rows", "段で表示（下へ進む）"],
+];
+let layout3d: Score3DLayout = isScore3DLayout(settings.getItem(LAYOUT_3D_KEY)) ? (settings.getItem(LAYOUT_3D_KEY) as Score3DLayout) : SCORE_3D_LAYOUTS[0];
+score3d.setLayout(layout3d);
+
+/** プルダウンの中身を、いまの 2D / 3D に合わせる。 */
+function updateLayoutSelect(): void {
+  const options = view3d ? LAYOUT_OPTIONS_3D : LAYOUT_OPTIONS_2D;
+  viewLayoutSelect.replaceChildren(...options.map(([value, label]) => new Option(label, value)));
+  viewLayoutSelect.value = view3d ? layout3d : layout2d;
+  viewLayoutSelect.title = view3d ? "3D 表示での楽譜の並べ方" : "2D の楽譜の並べ方";
+}
+
+function setLayout2d(value: Score2DLayout): void {
+  if (layout2d === value) return;
+  layout2d = value;
+  settings.setItem(LAYOUT_2D_KEY, value);
+  if (!performance) {
+    applyScoreLayout2d();
+    return;
+  }
+  renderScore();
+  osmd.cursor.update();
+  if (value === "spread") {
+    reattachCursor();
+    osmd.cursor.update();
+    updateSpread(true);
+  }
+}
+
+viewLayoutSelect.addEventListener("change", () => {
+  const value = viewLayoutSelect.value;
+  if (view3d) {
+    if (!isScore3DLayout(value)) return;
+    layout3d = value;
+    score3d.setLayout(value);
+    settings.setItem(LAYOUT_3D_KEY, value);
+  } else if (isScore2DLayout(value)) {
+    setLayout2d(value);
+  }
+  // 選んだあとは、左右のキーで前後の音符へ移れるように、フォーカスを外す。
+  viewLayoutSelect.blur();
+});
+updateLayoutSelect();
+applyScoreLayout2d();
+
+/** 見開きのめくり方（設定のウインドウの「2D の楽譜」）。 */
+const settingPageTurn = $<HTMLSelectElement>("setting-page-turn");
+settingPageTurn.value = pageTurn;
+settingPageTurn.addEventListener("change", () => {
+  pageTurn = settingPageTurn.value === "one" ? "one" : "two";
+  settings.setItem(PAGE_TURN_KEY, pageTurn);
+  updateSpread(true);
+});
+
+// 見開きでは、楽譜の領域の大きさが変わったら、ページの大きさを合わせて描き直す（縦にスクロールのときは OSMD が自分で描き直す）。
 {
-  const settingLayout = $<HTMLSelectElement>("setting-3d-layout");
-  const LAYOUT_KEY = "view-3d-layout";
-  const isLayout = (value: string | null): value is Score3DLayout => (SCORE_3D_LAYOUTS as readonly string[]).includes(value ?? "");
-  const saved = settings.getItem(LAYOUT_KEY);
-  settingLayout.value = isLayout(saved) ? saved : SCORE_3D_LAYOUTS[0];
-  score3d.setLayout(settingLayout.value as Score3DLayout);
-  settingLayout.addEventListener("change", () => {
-    if (!isLayout(settingLayout.value)) return;
-    score3d.setLayout(settingLayout.value);
-    settings.setItem(LAYOUT_KEY, settingLayout.value);
-  });
+  let timer: number | undefined;
+  new ResizeObserver(() => {
+    if (layout2d !== "spread" || !performance) return;
+    window.clearTimeout(timer);
+    timer = window.setTimeout(() => {
+      const size = spreadPageSizeFor();
+      if (size.width === spreadPageSize.width && size.height === spreadPageSize.height) return;
+      renderScore();
+      osmd.cursor.update();
+      reattachCursor();
+      osmd.cursor.update();
+      updateSpread(true);
+    }, 200);
+  }).observe(scoreWrap);
+}
+
+// 見開きは、ホイールでもめくれる。1 回の操作で何ページも進まないよう、めくったあと少しのあいだは受け付けない。
+{
+  let lastTurn = 0;
+  scoreWrap.addEventListener(
+    "wheel",
+    (event) => {
+      if (layout2d !== "spread" || !performance || Math.abs(event.deltaY) < 1) return;
+      event.preventDefault();
+      const now = Date.now();
+      if (now - lastTurn < 400) return;
+      lastTurn = now;
+      turnSpread(event.deltaY > 0 ? 1 : -1);
+    },
+    { passive: false },
+  );
 }
 
 /** 3D 表示で、再生位置が通り過ぎた音符の見せ方。 */
@@ -858,7 +1098,10 @@ function attachSettingReset(control: HTMLElement, label: string, isDefault: () =
     });
 
   resetSelect(settingTheme, DEFAULT_THEME, "テーマ");
-  resetSelect(settingZoom, String(Math.round(DEFAULT_ZOOM * 100)), "楽譜の表示倍率");
+  resetSelect(settingZoom, String(DEFAULT_ZOOM), "楽譜の表示倍率");
+  resetRange(scoreMarginInputs[0], DEFAULT_SCORE_MARGIN, "左の余白");
+  resetRange(scoreMarginInputs[1], DEFAULT_SCORE_MARGIN, "右の余白");
+  resetSelect(settingPageTurn, "two", "見開きのページのめくり方");
   resetCheck(settingVisual, true, "「楽器の動き」のパネル");
   for (const input of $<HTMLDivElement>("setting-marks").querySelectorAll<HTMLInputElement>("input[type='checkbox']")) {
     const name = input.closest(".setting")?.querySelector("span")?.textContent ?? "記号の表示";
@@ -892,6 +1135,38 @@ settingsResetAll.addEventListener("click", () => {
   }
   refreshSettingResets();
 });
+
+// 設定のウインドウのタブ。開いていたタブは、ウインドウを閉じても次に開くまで覚えておく。
+const settingsTabs = [...settingsDialog.querySelectorAll<HTMLButtonElement>(".settings-tabs [role='tab']")];
+
+function selectSettingsTab(tab: HTMLButtonElement, focus = false): void {
+  for (const other of settingsTabs) {
+    const selected = other === tab;
+    other.setAttribute("aria-selected", String(selected));
+    other.tabIndex = selected ? 0 : -1;
+    $<HTMLDivElement>(other.getAttribute("aria-controls")!).hidden = !selected;
+  }
+  if (focus) tab.focus();
+}
+
+for (const tab of settingsTabs) {
+  tab.addEventListener("click", () => selectSettingsTab(tab));
+  // 左右の矢印、Home、End でタブを移る。
+  tab.addEventListener("keydown", (event) => {
+    const index = settingsTabs.indexOf(tab);
+    const last = settingsTabs.length - 1;
+    const next =
+      event.key === "ArrowRight" ? (index + 1) % settingsTabs.length
+      : event.key === "ArrowLeft" ? (index + last) % settingsTabs.length
+      : event.key === "Home" ? 0
+      : event.key === "End" ? last
+      : -1;
+    if (next < 0) return;
+    event.preventDefault();
+    selectSettingsTab(settingsTabs[next], true);
+  });
+}
+selectSettingsTab(settingsTabs[0]);
 
 $<HTMLButtonElement>("settings-open").addEventListener("click", () => {
   refreshSettingResets();
@@ -983,8 +1258,16 @@ const CLICK_MARGIN = 8;
 scoreEl.addEventListener("click", (event) => {
   if (!performance || !osmd.GraphicSheet) return;
   const sheet = osmd.GraphicSheet;
-  const position = sheet.svgToOsmd(sheet.domToSvg(new PointF2D(event.clientX, event.clientY)));
-  const entry = sheet.GetNearestStaffEntry(position);
+  // 見開きではページごとに SVG が分かれ、位置もページごとに測る。押したページの SVG で、OSMD の座標に直す。
+  const pageEl = event.target instanceof Element ? event.target.closest<HTMLElement>("[id^='osmdCanvasPage']") : null;
+  const svg = pageEl?.querySelector("svg");
+  const ctm = svg?.getScreenCTM();
+  if (!pageEl || !svg || !ctm) return;
+  const point = new DOMPoint(event.clientX, event.clientY).matrixTransform(ctm.inverse());
+  const position = sheet.svgToOsmd(new PointF2D(point.x, point.y));
+  const pageNumber = Number(pageEl.id.slice("osmdCanvasPage".length));
+  const page = sheet.MusicPages.find((p) => p.PageNumber === pageNumber);
+  const entry = sheet.GetNearestStaffEntry(position, page);
   const sourceTime = entry?.getAbsoluteTimestamp()?.RealValue;
   if (!entry || sourceTime === undefined) return;
   // タイトルや余白など、五線から縦に離れた場所のクリックは無視する（五線の高さは 4）。
@@ -1015,6 +1298,14 @@ function moveTo(time: number): void {
  * 右キーで次の音符、左キーで前の音符の位置へ移る（どれかのパートで音が鳴り始める位置。休符だけの位置は飛ばす）。
  * プルダウンやテンポのスライダーを操作しているときは、そちらのキー操作を優先する。
  */
+// 見開きは、PageDown / PageUp でもめくれる。
+window.addEventListener("keydown", (event) => {
+  if (event.key !== "PageDown" && event.key !== "PageUp") return;
+  if (layout2d !== "spread" || view3d || settingsDialog.open || event.ctrlKey || event.altKey || event.metaKey) return;
+  event.preventDefault();
+  turnSpread(event.key === "PageDown" ? 1 : -1);
+});
+
 window.addEventListener("keydown", (event) => {
   if (event.key !== "ArrowRight" && event.key !== "ArrowLeft") return;
   if (event.ctrlKey || event.altKey || event.metaKey || event.shiftKey || !performance || settingsDialog.open) return;
@@ -1117,6 +1408,7 @@ function frame(): void {
     if (!seeking) seekInput.value = String(pos);
     timeLabel.textContent = `${formatTime(pos)} / ${formatTime(performance.totalTime)}`;
     syncCursor(pos);
+    if (layout2d === "spread" && cursorPage() !== spreadCursorPage) updateSpread();
     updateTempoLabel(pos);
   }
   syncSliders();

@@ -158,6 +158,16 @@ input[type="range"]:disabled {
   border-color: var(--accent);
 }
 
+/* 楽譜の並べ方。中身は 2D / 3D で入れ替わる（src/main.ts）。 */
+.view-layout {
+  padding: 3px 6px;
+  font: inherit;
+  color: inherit;
+  background: var(--control);
+  border: 1px solid var(--control-border);
+  border-radius: 4px;
+}
+
 /* 設定を開くボタン。ツールバーの右端に置く。 */
 .toolbar .settings-open {
   margin-left: auto;
@@ -208,6 +218,50 @@ input[type="range"]:disabled {
 .settings-close:hover {
   color: var(--text);
   background: var(--control-hover);
+}
+
+/* ウインドウは、ヘッダー・タブ・中身・フッターの縦並び。中身だけをスクロールする。 */
+.settings[open] {
+  display: flex;
+  flex-direction: column;
+}
+
+.settings-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px;
+  padding: 6px 12px 0;
+  border-bottom: 1px solid var(--border);
+}
+
+.settings-tabs [role="tab"] {
+  margin-bottom: -1px;
+  padding: 6px 10px;
+  font: inherit;
+  font-size: 13px;
+  color: var(--muted);
+  background: transparent;
+  border: 1px solid transparent;
+  border-radius: 4px 4px 0 0;
+  cursor: pointer;
+}
+
+.settings-tabs [role="tab"]:hover {
+  color: var(--text);
+  background: var(--control-hover);
+}
+
+.settings-tabs [role="tab"][aria-selected="true"] {
+  color: var(--text);
+  background: var(--panel);
+  border-color: var(--border);
+  border-bottom-color: var(--panel);
+}
+
+.settings-body {
+  flex: 1 1 auto;
+  min-height: min(340px, calc(100vh - 220px));
+  overflow-y: auto;
 }
 
 .settings section {
@@ -632,6 +686,48 @@ input[type="range"]:disabled {
 
 #score {
   cursor: pointer;
+}
+
+/*
+ * 見開き。OSMD がページごとに作る要素（#osmdCanvasPage1、2…）を左右に並べ、いま見せる 2 ページ以外は隠す。
+ * ページの大きさは src/main.ts が楽譜の領域に合わせて決める。余白とページの間の幅は SPREAD_PADDING / SPREAD_GAP と合わせる。
+ */
+#score-wrap.spread {
+  overflow: hidden;
+  background: var(--bg);
+}
+
+#score.spread {
+  display: flex;
+  justify-content: center;
+  align-items: flex-start;
+  gap: 16px;
+  height: 100%;
+  padding: 16px;
+}
+
+#score.spread > [id^="osmdCanvasPage"] {
+  flex: none;
+  background: var(--score-bg);
+  box-shadow: 0 1px 6px rgba(0, 0, 0, 0.18);
+}
+
+#score.spread > .spread-hidden {
+  display: none;
+}
+
+/* ページ番号（右下）。 */
+.spread-page-label {
+  position: absolute;
+  right: 20px;
+  bottom: 10px;
+  padding: 2px 8px;
+  font-size: 12px;
+  color: var(--muted);
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  pointer-events: none;
 }
 
 .message {

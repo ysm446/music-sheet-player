@@ -38,5 +38,6 @@ dist-electron/
 samples/*
 !samples/test/
 !samples/vivaldi_summer_third_movement/
+!samples/cello_suite_prelude/
 
 docs/references/
