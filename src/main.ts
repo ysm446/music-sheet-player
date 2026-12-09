@@ -289,21 +289,28 @@ function updateButtons(): void {
 
 // ---- パートごとの音源 ----
 
-const ENGINE_LABELS: Record<Engine, string> = {
-  piano: "ピアノ（物理モデル）",
-  piano2: "ピアノ（改良版）",
-  violin: "バイオリン（物理モデル）",
-  violin2: "バイオリン（改良版）",
-  viola: "ビオラ（物理モデル）",
-  viola2: "ビオラ（改良版）",
-  cello: "チェロ（物理モデル）",
-  cello2: "チェロ（改良版）",
-  contrabass: "コントラバス（物理モデル）",
-  contrabass2: "コントラバス（改良版）",
-  harpsichord: "チェンバロ（物理モデル）",
-  harpsichord2: "チェンバロ（改良版）",
-  flute: "フルート（物理モデル）",
-};
+/**
+ * 楽器（カテゴリ）と、その楽器のモデル（音源）。パートの欄では、楽器とモデルを別々のプルダウンで選ぶ。
+ * モデルの並びは「標準」「改良版」の順にそろえ、楽器を切り替えたときは同じ位置のモデルを選ぶ。
+ */
+const INSTRUMENTS: { label: string; models: { engine: Engine; label: string }[] }[] = [
+  { label: "ピアノ", models: [{ engine: "piano", label: "標準" }, { engine: "piano2", label: "改良版" }] },
+  { label: "バイオリン", models: [{ engine: "violin", label: "標準" }, { engine: "violin2", label: "改良版" }] },
+  { label: "ビオラ", models: [{ engine: "viola", label: "標準" }, { engine: "viola2", label: "改良版" }] },
+  { label: "チェロ", models: [{ engine: "cello", label: "標準" }, { engine: "cello2", label: "改良版" }] },
+  { label: "コントラバス", models: [{ engine: "contrabass", label: "標準" }, { engine: "contrabass2", label: "改良版" }] },
+  { label: "チェンバロ", models: [{ engine: "harpsichord", label: "標準" }, { engine: "harpsichord2", label: "改良版" }] },
+  { label: "フルート", models: [{ engine: "flute", label: "標準" }] },
+];
+
+/** 音源から、その楽器の番号（INSTRUMENTS の位置）とモデルの番号を引く。 */
+function findEngine(engine: string): { instrument: number; model: number } | undefined {
+  for (const [instrument, { models }] of INSTRUMENTS.entries()) {
+    const model = models.findIndex((m) => m.engine === engine);
+    if (model >= 0) return { instrument, model };
+  }
+  return undefined;
+}
 
 /** 音源の選択は楽譜のファイル名とパートごとに覚えておく。 */
 function engineKey(scoreName: string, partIndex: number): string {
@@ -389,7 +396,7 @@ function defaultEngine(part: Part, sound: string): Engine {
 
 function savedEngine(scoreName: string, part: Part, sound: string): Engine {
   const saved = settings.getItem(engineKey(scoreName, part.index));
-  return saved !== null && saved in ENGINE_LABELS ? (saved as Engine) : defaultEngine(part, sound);
+  return saved !== null && findEngine(saved) ? (saved as Engine) : defaultEngine(part, sound);
 }
 
 /** 鳴らないパート（オフ、またはほかのパートがソロ）の名前を薄くする。 */
@@ -474,15 +481,32 @@ function renderParts(perf: Performance, scoreName: string, partSounds: string[])
       li.dataset.part = String(part.index);
       li.append(row);
       if (!part.isDrum) {
-        const select = document.createElement("select");
-        select.title = "このパートを鳴らす音源";
-        for (const engine of Object.keys(ENGINE_LABELS) as Engine[]) {
-          select.add(new Option(ENGINE_LABELS[engine], engine));
-        }
-        select.value = initialEngine;
-        player.setEngine(part.index, select.value as Engine);
-        select.addEventListener("change", () => {
-          const engine = select.value as Engine;
+        // 楽器（カテゴリ）とモデルを、横に並べた 2 つのプルダウンで選ぶ。モデルが 1 つしかない楽器では、モデルの欄は選べない。
+        const engineRow = document.createElement("div");
+        engineRow.className = "part-engine";
+        const instrumentSelect = document.createElement("select");
+        instrumentSelect.className = "part-instrument";
+        instrumentSelect.title = "このパートを鳴らす楽器";
+        instrumentSelect.setAttribute("aria-label", `${part.name} の楽器`);
+        for (const [i, instrument] of INSTRUMENTS.entries()) instrumentSelect.add(new Option(instrument.label, String(i)));
+        const modelSelect = document.createElement("select");
+        modelSelect.className = "part-model";
+        modelSelect.title = "この楽器のモデル（音源）";
+        modelSelect.setAttribute("aria-label", `${part.name} の楽器のモデル`);
+        let currentEngine: Engine = initialEngine;
+        const fillModels = (instrument: number, model: number) => {
+          const { models } = INSTRUMENTS[instrument];
+          modelSelect.replaceChildren(...models.map((m) => new Option(m.label, m.engine)));
+          modelSelect.value = models[Math.min(model, models.length - 1)].engine;
+          modelSelect.disabled = models.length < 2;
+        };
+        const initial = findEngine(initialEngine) ?? { instrument: 0, model: 0 };
+        instrumentSelect.value = String(initial.instrument);
+        fillModels(initial.instrument, initial.model);
+        player.setEngine(part.index, currentEngine);
+        const changeEngine = () => {
+          const engine = modelSelect.value as Engine;
+          currentEngine = engine;
           showInstrument(engine);
           ensembleButton.hidden = !isBowedEngine(engine);
           player.setEngine(part.index, engine);
@@ -490,8 +514,15 @@ function renderParts(perf: Performance, scoreName: string, partSounds: string[])
           // 左右の位置を自分で決めていなければ、新しい音源の既定の位置にする。
           if (settings.getItem(panKey(scoreName, part.index)) === null) applyPan(defaultPan(engine, part.index));
           updateVisual();
+        };
+        instrumentSelect.addEventListener("change", () => {
+          // 楽器を切り替えたら、いま選んでいるのと同じ位置のモデル（改良版なら改良版）にする。なければ標準。
+          fillModels(Number(instrumentSelect.value), findEngine(currentEngine)?.model ?? 0);
+          changeEngine();
         });
-        li.append(select);
+        modelSelect.addEventListener("change", changeEngine);
+        engineRow.append(instrumentSelect, modelSelect);
+        li.append(engineRow);
 
         // 左右の位置。ダブルクリックで既定の位置（バイオリン以外は中央）に戻す。
         const panRow = document.createElement("label");
@@ -510,14 +541,14 @@ function renderParts(perf: Performance, scoreName: string, partSounds: string[])
           player.setPan(part.index, pan.valueAsNumber / 100);
         };
         const savedPan = settings.getItem(panKey(scoreName, part.index));
-        applyPan(savedPan === null ? defaultPan(select.value as Engine, part.index) : Number(savedPan) || 0);
+        applyPan(savedPan === null ? defaultPan(currentEngine, part.index) : Number(savedPan) || 0);
         pan.addEventListener("input", () => {
           applyPan(pan.valueAsNumber);
           settings.setItem(panKey(scoreName, part.index), pan.value);
         });
         pan.addEventListener("dblclick", () => {
           settings.removeItem(panKey(scoreName, part.index));
-          applyPan(defaultPan(select.value as Engine, part.index));
+          applyPan(defaultPan(currentEngine, part.index));
         });
         panRow.append("左右", pan, panValue);
         li.append(panRow);
