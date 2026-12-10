@@ -93,9 +93,59 @@ input[type="range"]:disabled {
   cursor: default;
 }
 
-#seek {
+/* 再生位置のスライダー。後ろに、小節の目盛りと練習番号（src/main.ts の renderSeekMarks が作る）を重ねる。 */
+.seek {
+  position: relative;
+  display: flex;
   flex: 1;
   min-width: 160px;
+}
+
+#seek {
+  position: relative;
+  width: 100%;
+}
+
+/* 左右の 5px は、つまみの中心が動く範囲（つまみの幅の半分）に合わせている。 */
+.seek-marks {
+  position: absolute;
+  inset: 0 5px;
+  pointer-events: none;
+}
+
+.seek-mark {
+  position: absolute;
+  top: 50%;
+  width: 1px;
+  height: 7px;
+  transform: translateY(-50%);
+  background: var(--muted);
+  opacity: 0.3;
+}
+
+.seek-mark.rehearsal {
+  height: 12px;
+  opacity: 0.75;
+}
+
+.seek-label {
+  position: absolute;
+  bottom: calc(50% + 5px);
+  transform: translateX(-50%);
+  /* 押しやすいように、文字のまわりも押せる範囲にする。 */
+  padding: 3px 4px 2px;
+  font-size: 9px;
+  font-weight: 600;
+  line-height: 1;
+  white-space: nowrap;
+  color: var(--muted);
+  pointer-events: auto;
+  cursor: pointer;
+  user-select: none;
+}
+
+.seek-label:hover {
+  color: var(--accent);
 }
 
 .time {

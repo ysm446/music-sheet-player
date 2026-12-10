@@ -73,12 +73,24 @@ export interface Step {
   bpm: number;
 }
 
+/** 小節の始まり（演奏順）。反復で同じ小節を通るたびに 1 つずつ入る。 */
+export interface MeasureMark {
+  /** 小節が始まる演奏時刻（秒）。 */
+  time: number;
+  /** 小節番号。 */
+  number: number;
+  /** この小節に付いた練習番号（A、B、C など）。 */
+  rehearsal?: string;
+}
+
 export interface Performance {
   parts: Part[];
   notes: NoteEvent[];
   /** ダンパーペダルの操作（時刻順）。 */
   pedals: PedalEvent[];
   steps: Step[];
+  /** 小節の始まり（時刻順）。再生位置のスライダーの目盛りに使う。 */
+  measures: MeasureMark[];
   totalTime: number;
   /** 曲頭のテンポ（BPM）。テンポ変更の基準にする。 */
   initialBpm: number;
@@ -122,6 +134,8 @@ export function buildPerformance(osmd: OpenSheetMusicDisplay): Performance {
 
   const notes: NoteEvent[] = [];
   const steps: Step[] = [];
+  const measures: MeasureMark[] = [];
+  let measureIndex = -1;
   const slurs = new Map<Note["ParentVoiceEntry"]["ParentVoice"], {
     previous: NoteEvent; nextSource: number; endSource: number;
   }>();
@@ -152,6 +166,14 @@ export function buildPerformance(osmd: OpenSheetMusicDisplay): Performance {
     prevStep = { source, seconds, secondsPerWhole, continuous };
 
     steps.push({ time: seconds, enrolledTime: timestamp, sourceTime: source, bpm });
+
+    // 小節が変わったか、反復で飛んだら、小節の始まりとして記録する。
+    if (it.CurrentMeasureIndex !== measureIndex || !continuous) {
+      measureIndex = it.CurrentMeasureIndex;
+      const measure = it.CurrentMeasure;
+      const rehearsal = measure?.rehearsalExpression?.label?.trim();
+      measures.push({ time: seconds, number: measure?.MeasureNumber ?? measureIndex + 1, ...(rehearsal ? { rehearsal } : {}) });
+    }
 
     for (const voiceEntry of it.CurrentVoiceEntries) {
       if (voiceEntry.IsGrace) continue;
@@ -239,6 +261,7 @@ export function buildPerformance(osmd: OpenSheetMusicDisplay): Performance {
     notes,
     pedals: pedals.events,
     steps,
+    measures,
     totalTime,
     initialBpm: steps[0]?.bpm ?? DEFAULT_BPM,
   };

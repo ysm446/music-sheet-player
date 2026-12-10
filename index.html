@@ -21,7 +21,10 @@
           <rect x="5.5" y="5.5" width="13" height="13" rx="1.5" />
         </svg>
       </button>
-      <input id="seek" type="range" min="0" max="1" step="0.01" value="0" disabled />
+      <div class="seek">
+        <div id="seek-marks" class="seek-marks" aria-hidden="true"></div>
+        <input id="seek" type="range" min="0" max="1" step="0.01" value="0" disabled />
+      </div>
       <span id="time" class="time">0:00 / 0:00</span>
       <label class="tempo" title="曲頭のテンポを基準に変更します。曲中のテンポ変化は同じ比率で速く／遅くなります">
         テンポ

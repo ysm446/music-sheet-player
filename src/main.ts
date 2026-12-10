@@ -21,6 +21,7 @@ document.body.insertAdjacentHTML("afterbegin", instrumentIcons);
 const playButton = $<HTMLButtonElement>("play");
 const stopButton = $<HTMLButtonElement>("stop");
 const seekInput = $<HTMLInputElement>("seek");
+const seekMarks = $<HTMLDivElement>("seek-marks");
 const timeLabel = $<HTMLSpanElement>("time");
 const tempoInput = $<HTMLInputElement>("tempo");
 const tempoLabel = $<HTMLSpanElement>("tempo-value");
@@ -1202,6 +1203,7 @@ async function loadScore(file: ScoreFile): Promise<void> {
   setupVisualParts(performance);
   seekInput.max = String(performance.totalTime);
   seekInput.value = "0";
+  renderSeekMarks();
   setupTempo(performance.initialBpm);
   showMessage(performance.notes.length === 0 ? "演奏できる音符が見つかりませんでした。" : "");
   updateButtons();
@@ -1241,6 +1243,48 @@ player.onEnd = () => {
   osmd.cursor.reset();
   updateButtons();
 };
+
+/** 再生位置のスライダーの目盛りの、最低限の間隔（px）。これより詰まるときは、小節を間引く。 */
+const SEEK_MARK_SPACING = 4;
+/** 練習番号の文字どうしの、最低限の間隔（px）。 */
+const SEEK_LABEL_SPACING = 14;
+
+/**
+ * 再生位置のスライダーに、小節の目盛りと練習番号（A、B、C など）を置く。
+ * 小節が多くて目盛りが詰まるときは、2・5・10… 小節おきに間引く（練習番号のある小節は必ず置く）。
+ * 練習番号の文字は押せる（その小節の頭へ移る）。
+ */
+function renderSeekMarks(): void {
+  seekMarks.replaceChildren();
+  const width = seekMarks.clientWidth;
+  if (!performance || performance.totalTime <= 0 || width <= 0) return;
+  const { measures, totalTime } = performance;
+  const spacing = width / Math.max(1, measures.length);
+  const every = [1, 2, 5, 10, 20, 50].find((n) => spacing * n >= SEEK_MARK_SPACING) ?? 100;
+  let lastLabel = -Infinity;
+  for (const measure of measures) {
+    if (!measure.rehearsal && measure.number % every !== 0) continue;
+    const ratio = Math.min(1, measure.time / totalTime);
+    const mark = document.createElement("span");
+    mark.className = measure.rehearsal ? "seek-mark rehearsal" : "seek-mark";
+    mark.style.left = `${ratio * 100}%`;
+    seekMarks.append(mark);
+    if (!measure.rehearsal || ratio * width - lastLabel < SEEK_LABEL_SPACING) continue;
+    lastLabel = ratio * width;
+    const label = document.createElement("span");
+    label.className = "seek-label";
+    label.textContent = measure.rehearsal;
+    label.style.left = `${ratio * 100}%`;
+    label.title = `${measure.rehearsal}（${measure.number} 小節）へ移る`;
+    // 文字を押したら、その練習番号の小節の頭へ再生位置を移す。
+    label.addEventListener("click", () => {
+      void player.seek(measure.time).then(updateButtons);
+    });
+    seekMarks.append(label);
+  }
+}
+// スライダーの幅が変わったら、間引き方を決め直す。
+new ResizeObserver(renderSeekMarks).observe(seekMarks);
 
 seekInput.addEventListener("input", () => {
   seeking = true;
