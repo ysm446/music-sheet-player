@@ -26,8 +26,9 @@ declare global {
       setSetting(key: string, value: string | null): void;
       /** 設定のファイルがまだないときに、以前の保存先（localStorage）の設定を引き継ぐ。 */
       importSettings(values: Record<string, string>): void;
-      /** ウインドウの外側の大きさを、実際の画素で指定した大きさにする（録画用）。 */
-      setWindowPixelSize(width: number, height: number): void;
-    };
+      /** スクリーンショット（F12）を保存したとき。保存できなかったときは null。 */
+      onScreenshot(callback: (filePath: string | null) => void): void;
+      /** 保存したスクリーンショットを、エクスプローラーで開く。 */
+      revealScreenshot(filePath: string): void;    };
   }
 }

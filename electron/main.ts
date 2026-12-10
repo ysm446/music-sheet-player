@@ -1,7 +1,7 @@
-import { app, BrowserWindow, dialog, ipcMain, Menu, screen, type Display, type MenuItemConstructorOptions } from "electron";
-import { execFile } from "node:child_process";
+import { app, BrowserWindow, dialog, ipcMain, Menu, screen, shell, type MenuItemConstructorOptions, type Rectangle } from "electron";
+import { execFile, type ChildProcess } from "node:child_process";
 import { existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -300,7 +300,17 @@ function buildMenu(): void {
           })),
         },
         { type: "separator" },
-        { label: "開発者ツール", accelerator: "F12", role: "toggleDevTools" },
+        {
+          label: `動画用サイズ（${VIDEO_WIDTH}×${VIDEO_HEIGHT} 画素）`,
+          type: "checkbox",
+          checked: videoSize !== null,
+          accelerator: "F11",
+          click: toggleVideoSize,
+        },
+        { label: "スクリーンショット", accelerator: "F12", click: () => void captureScreenshot(false) },
+        { label: "スクリーンショット（表示倍率 100% の大きさ）", accelerator: "Shift+F12", click: () => void captureScreenshot(true) },
+        { type: "separator" },
+        { label: "開発者ツール", accelerator: "CmdOrCtrl+Shift+I", role: "toggleDevTools" },
       ],
     },
   ];
@@ -333,13 +343,6 @@ function registerIpc(): void {
     if (typeof value === "string") settings[key] = value;
     else delete settings[key];
     scheduleSaveSettings();
-    if (key === UI_SCALE_KEY) applyUiScale();
-    if (key === MENU_HIDDEN_KEY) applyMenuBar();
-  });
-  ipcMain.on("window:pixel-size", (_event, width: unknown, height: unknown) => {
-    if (typeof width !== "number" || typeof height !== "number") return;
-    if (!(width >= 320 && width <= 7680 && height >= 240 && height <= 4320)) return;
-    setWindowPixelSize(width, height);
   });
   ipcMain.on("settings:import", (_event, values: unknown) => {
     if (settingsExist || !values || typeof values !== "object") return;
@@ -349,44 +352,28 @@ function registerIpc(): void {
     saveSettings();
   });
 
+  // 通知のクリックから保存先を開く。スクリーンショットのフォルダの中だけ受け付ける。
+  ipcMain.on("screenshot:reveal", (_event, filePath: unknown) => {
+    if (typeof filePath !== "string" || path.dirname(filePath) !== screenshotDir() || !existsSync(filePath)) return;
+    shell.showItemInFolder(filePath);
+  });
+
   ipcMain.handle("score:initial", async (): Promise<ScoreFile | null> => {
     const initial = initialScorePath(process.argv);
     return initial ? openScorePath(initial) : null;
   });
 }
 
-// ---- 画面全体の倍率 ----
-// 設定の ui-scale は、実際の画素に対する倍率（%）。100 なら、CSS の 1px が画面の 1 画素になる。
-// 保存がなければ Windows の拡大率に従う（何もしないのと同じ）。
-// Electron の倍率（zoomFactor）は Windows の拡大率に掛かるので、Windows の拡大率で割って渡す。
+// ---- 動画用サイズ ----
+// F11（メニューの「表示 → 動画用サイズ」）で切り替える。録画用に、Windows の拡大率を打ち消して（CSS の 1px を画面の 1 画素にして）、
+// メニューバーを隠し、タイトルバーより下の中身を実際の画素で VIDEO_WIDTH×VIDEO_HEIGHT にする。
+// もう一度押すと、切り替える前の位置、大きさ、最大化、倍率に戻す。保存はしない（起動時はいつもふつうの表示）。
 
-const UI_SCALE_KEY = "ui-scale";
-const MIN_UI_SCALE = 50;
-const MAX_UI_SCALE = 300;
-
-function uiZoomFactor(display: Display): number {
-  const percent = Number(settings[UI_SCALE_KEY]);
-  if (!Number.isFinite(percent) || percent < MIN_UI_SCALE || percent > MAX_UI_SCALE) return 1;
-  return percent / 100 / display.scaleFactor;
-}
-
-function applyUiScale(): void {
-  const win = mainWindow;
-  if (!win) return;
-  const factor = uiZoomFactor(screen.getDisplayMatching(win.getBounds()));
-  if (Math.abs(win.webContents.getZoomFactor() - factor) > 1e-4) win.webContents.setZoomFactor(factor);
-}
-
-/** メニューバーを隠す設定。隠している間も、Alt を押すと出る。メニューのショートカットは隠していても使える。 */
-const MENU_HIDDEN_KEY = "menu-bar-hidden";
-
-function applyMenuBar(): void {
-  const win = mainWindow;
-  if (!win) return;
-  const hidden = settings[MENU_HIDDEN_KEY] === "1";
-  win.setAutoHideMenuBar(hidden);
-  win.setMenuBarVisibility(!hidden);
-}
+const VIDEO_WIDTH = 1920;
+const VIDEO_HEIGHT = 1080;
+/** 動画用サイズの間、戻すために覚えておく切り替える前の状態。ふつうの表示のときは null。 */
+let videoSize: { bounds: Rectangle; maximized: boolean; zoom: number } | null = null;
+let pixelSizeProcess: ChildProcess | undefined;
 
 /**
  * ウインドウの大きさを Windows の API で合わせる PowerShell のスクリプト。タイトルバーより下の領域を、画素で数えた大きさにする。
@@ -416,36 +403,100 @@ $cy = ($w.B - $w.T) + $Height - ($c.B - $c.T)
 [void][PixelSize]::SetWindowPos($h, [IntPtr]::Zero, 0, 0, $cx, $cy, 0x16)
 `;
 
-/**
- * タイトルバーより下の領域（メニューバーと中身。メニューバーを隠していれば中身だけ）を、実際の画素で指定した大きさにする。
- * 録画用。録画ソフトがウインドウを録るときの範囲に合わせている。
- */
-function setWindowPixelSize(width: number, height: number): void {
-  const win = mainWindow;
-  if (!win) return;
+function setVideoSize(win: BrowserWindow, enabled: boolean): void {
+  // 前の切り替えの大きさ合わせが残っていたら、止める（戻したあとに大きさを変えられないように）。
+  pixelSizeProcess?.kill();
+  pixelSizeProcess = undefined;
+  if (!enabled) {
+    const saved = videoSize;
+    if (!saved) return;
+    videoSize = null;
+    win.webContents.setZoomFactor(saved.zoom);
+    win.setAutoHideMenuBar(false);
+    win.setMenuBarVisibility(true);
+    win.setBounds(saved.bounds);
+    if (saved.maximized) win.maximize();
+    return;
+  }
   if (win.isFullScreen()) win.setFullScreen(false);
-  if (win.isMaximized()) win.unmaximize();
-  // まず Electron でおおよその大きさにする（Windows 以外はここまで）。
+  if (!videoSize) {
+    const maximized = win.isMaximized();
+    if (maximized) win.unmaximize();
+    videoSize = { bounds: win.getNormalBounds(), maximized, zoom: win.webContents.getZoomFactor() };
+  }
   const scale = screen.getDisplayMatching(win.getBounds()).scaleFactor;
-  win.setContentSize(Math.round(width / scale), Math.round(height / scale));
+  win.webContents.setZoomFactor(1 / scale);
+  // メニューバーは映さない。隠している間も Alt で出て、ショートカットはそのまま使える。
+  win.setAutoHideMenuBar(true);
+  win.setMenuBarVisibility(false);
+  // まず Electron でおおよその大きさにする（Windows 以外はここまで）。
+  win.setContentSize(Math.round(VIDEO_WIDTH / scale), Math.round(VIDEO_HEIGHT / scale));
   if (process.platform !== "win32") return;
   const handle = win.getNativeWindowHandle();
   const hwnd = handle.length >= 8 ? handle.readBigUInt64LE(0) : BigInt(handle.readUInt32LE(0));
-  const script = `& { ${PIXEL_SIZE_SCRIPT} } ${hwnd} ${Math.round(width)} ${Math.round(height)}`;
+  const script = `& { ${PIXEL_SIZE_SCRIPT} } ${hwnd} ${VIDEO_WIDTH} ${VIDEO_HEIGHT}`;
   const encoded = Buffer.from(script, "utf16le").toString("base64");
-  execFile("powershell.exe", ["-NoProfile", "-NonInteractive", "-EncodedCommand", encoded], { windowsHide: true }, (error) => {
-    if (error) console.error("ウインドウの大きさを画素単位で合わせられませんでした", error);
+  const child = execFile("powershell.exe", ["-NoProfile", "-NonInteractive", "-EncodedCommand", encoded], { windowsHide: true }, (error) => {
+    if (pixelSizeProcess === child) pixelSizeProcess = undefined;
+    if (error && !child.killed) console.error("ウインドウの大きさを画素単位で合わせられませんでした", error);
   });
+  pixelSizeProcess = child;
+}
+
+function toggleVideoSize(): void {
+  if (!mainWindow) return;
+  setVideoSize(mainWindow, videoSize === null);
+  // メニューの印を合わせる。
+  buildMenu();
+}
+
+// ---- スクリーンショット ----
+// F12 で画面の画素のまま、Shift+F12 で表示倍率 100% 相当の大きさで、アプリのフォルダの data/screenshots/ に PNG で保存する
+//（data/ は Git の管理に入れない）。保存したら画面に知らせ、通知のクリックで保存先を開く。
+
+const screenshotDir = (): string => path.join(app.getAppPath(), "data", "screenshots");
+
+/** 連続で撮っても前の通知が写らないよう、通知を隠して、消えた画面が描かれるまで待つ。 */
+const HIDE_TOAST_SCRIPT = `new Promise((resolve) => {
+  document.getElementById("screenshot-toast")?.setAttribute("hidden", "");
+  requestAnimationFrame(() => requestAnimationFrame(resolve));
+})`;
+
+/**
+ * 画面の中身（メニューバーより下）を撮る。capturePage は実際の画素で撮る。
+ * logical（Shift+F12）のときは、Windows の拡大率を掛ける前の大きさへ縮める（構図は変わらない）。
+ */
+async function captureScreenshot(logical: boolean): Promise<void> {
+  const win = mainWindow;
+  if (!win) return;
+  let filePath: string | null = null;
+  try {
+    await win.webContents.executeJavaScript(HIDE_TOAST_SCRIPT);
+    let image = await win.webContents.capturePage();
+    // 動画用サイズの間は、もう 100% の大きさなので縮めない。
+    if (logical && !videoSize) {
+      const [width, height] = win.getContentSize();
+      image = image.resize({ width, height, quality: "best" });
+    }
+    const now = new Date();
+    const pad = (n: number): string => String(n).padStart(2, "0");
+    const stamp =
+      `${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}` +
+      `-${pad(now.getHours())}${pad(now.getMinutes())}${pad(now.getSeconds())}`;
+    await mkdir(screenshotDir(), { recursive: true });
+    filePath = path.join(screenshotDir(), `screenshot-${stamp}${logical ? "-100pct" : ""}.png`);
+    await writeFile(filePath, image.toPNG());
+  } catch (error) {
+    console.error("スクリーンショットを保存できませんでした", error);
+    filePath = null;
+  }
+  if (!win.isDestroyed()) win.webContents.send("screenshot:done", filePath);
 }
 
 function createWindow(): void {
-  // 起動時の大きさは、倍率を変えても画面に入る量が同じになるようにする（Windows の拡大率に従うなら 1920×1080）。
-  // 倍率を 100% にしていれば、実際の画素で 1920×1080 になる。
-  const display = screen.getPrimaryDisplay();
-  const zoomFactor = uiZoomFactor(display);
   const win = new BrowserWindow({
-    width: Math.min(Math.round(1920 * zoomFactor), display.workAreaSize.width),
-    height: Math.min(Math.round(1080 * zoomFactor), display.workAreaSize.height),
+    width: 1920,
+    height: 1080,
     title: "Music Sheet Player",
     icon: path.join(here, "..", "public", process.platform === "win32" ? "app-icon.ico" : "app-icon.png"),
     webPreferences: {
@@ -454,15 +505,17 @@ function createWindow(): void {
       nodeIntegration: false,
       // ウィンドウが裏にあってもタイマーを間引かせない（音の予約が遅れて途切れるのを防ぐ）
       backgroundThrottling: false,
-      zoomFactor,
     },
   });
   mainWindow = win;
-  win.on("closed", () => (mainWindow = undefined));
-  applyMenuBar();
-  // 読み込みのあとと、拡大率の違う画面へ移したあとに、倍率を合わせ直す。
-  win.webContents.on("did-finish-load", applyUiScale);
-  win.on("moved", applyUiScale);
+  win.on("closed", () => {
+    mainWindow = undefined;
+    videoSize = null;
+  });
+  // 倍率は Electron が覚えていて、動画用サイズのまま閉じると次の起動で画面が小さくなる。読み込むたびに（動画用サイズの間を除いて）戻す。
+  win.webContents.on("did-finish-load", () => {
+    if (!videoSize) win.webContents.setZoomFactor(1);
+  });
   registerIpc();
 
   const devUrl = process.env["VITE_DEV_SERVER_URL"];

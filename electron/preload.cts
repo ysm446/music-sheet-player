@@ -24,5 +24,8 @@ contextBridge.exposeInMainWorld("api", {
   loadSettings: (): unknown => ipcRenderer.sendSync("settings:load"),
   setSetting: (key: string, value: string | null) => ipcRenderer.send("settings:set", key, value),
   importSettings: (values: Record<string, string>) => ipcRenderer.send("settings:import", values),
-  setWindowPixelSize: (width: number, height: number) => ipcRenderer.send("window:pixel-size", width, height),
-});
+  // スクリーンショット（F12）を保存したときの通知と、保存先を開く操作
+  onScreenshot: (callback: (filePath: string | null) => void) => {
+    ipcRenderer.on("screenshot:done", (_event, filePath: string | null) => callback(filePath));
+  },
+  revealScreenshot: (filePath: string) => ipcRenderer.send("screenshot:reveal", filePath),});

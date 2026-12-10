@@ -598,6 +598,70 @@ input[type="range"]:disabled {
   display: none;
 }
 
+/* スクリーンショット（F12）を保存したときの通知。クリックで保存先を開く。 */
+.screenshot-toast {
+  position: fixed;
+  right: 16px;
+  bottom: 16px;
+  z-index: 100;
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  width: 300px;
+  padding: 10px 14px;
+  color: var(--text);
+  background: var(--panel);
+  border: 1px solid var(--control-border);
+  border-radius: 8px;
+  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.3);
+}
+
+.screenshot-toast[hidden] {
+  display: none;
+}
+
+.screenshot-toast button {
+  min-height: 0;
+  padding: 0;
+  color: inherit;
+  font: inherit;
+  background: transparent;
+  border: 0;
+  cursor: pointer;
+}
+
+#screenshot-toast-open {
+  flex: 1;
+  min-width: 0;
+  text-align: left;
+}
+
+#screenshot-toast-open:disabled {
+  cursor: default;
+}
+
+#screenshot-toast-open span {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+#screenshot-toast-open span:empty {
+  display: none;
+}
+
+#screenshot-toast-title {
+  font-size: 13px;
+  font-weight: 600;
+}
+
+#screenshot-toast-file,
+#screenshot-toast-hint {
+  font-size: 11px;
+  color: var(--muted);
+}
+
 /* 楽器とモデルのプルダウンを 1 行に並べる。モデルの欄は狭くする。 */
 .part-engine {
   display: flex;

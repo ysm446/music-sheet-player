@@ -123,19 +123,6 @@
               <select id="setting-theme"></select>
             </label>
             <label class="setting">
-              <span title="画面全体（文字、ボタン、楽譜）の大きさ。実際の画素に対する倍率で、100% なら Windows の拡大率を打ち消した大きさになる。既定は Windows の拡大率と同じ。つまみを離したときに変わる">画面全体の倍率</span>
-              <input id="setting-ui-scale" type="range" min="50" max="300" step="5" value="100" />
-              <output id="setting-ui-scale-value" for="setting-ui-scale">100%</output>
-            </label>
-            <label class="setting">
-              <span title="「ファイル」「表示」のメニューバーを隠す。隠している間も、Alt を押すと出る。Ctrl+O などのショートカットはそのまま使える">メニューバーを隠す</span>
-              <input id="setting-menu-hidden" type="checkbox" />
-            </label>
-            <div class="setting">
-              <span title="タイトルバーより下の領域（メニューバーと中身。メニューバーを隠していれば中身だけ）を、実際の画素で 1920×1080 にする。録画用">ウインドウの大きさ</span>
-              <button id="setting-window-1080" type="button" class="small">1920×1080 画素にする</button>
-            </div>
-            <label class="setting">
               <span>「楽器の動き」のパネルを開く</span>
               <input id="setting-visual" type="checkbox" />
             </label>
@@ -257,6 +244,14 @@
         <button id="settings-reset-all" type="button" class="small">すべて既定値に戻す</button>
       </footer>
     </dialog>
+    <div id="screenshot-toast" class="screenshot-toast" role="status" hidden>
+      <button id="screenshot-toast-open" type="button">
+        <span id="screenshot-toast-title"></span>
+        <span id="screenshot-toast-file"></span>
+        <span id="screenshot-toast-hint"></span>
+      </button>
+      <button id="screenshot-toast-close" type="button" aria-label="閉じる">×</button>
+    </div>
     <script type="module" src="/src/main.ts"></script>
   </body>
 </html>

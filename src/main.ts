@@ -1120,50 +1120,6 @@ window.api.onTheme((id) => {
   if (isThemeId(id)) applyTheme(id);
 });
 
-// ---- 画面全体の倍率 ----
-// 実際の画素に対する倍率（%）。保存がなければ Windows の拡大率に従う。倍率を掛けるのはメインプロセス（electron/main.ts）で、
-// 設定（ui-scale）が変わると掛け直す。いまの倍率は devicePixelRatio に出る。
-
-const UI_SCALE_KEY = "ui-scale";
-const settingUiScale = $<HTMLInputElement>("setting-ui-scale");
-const settingUiScaleValue = $<HTMLOutputElement>("setting-ui-scale-value");
-let uiScale: number | null = (() => {
-  const saved = Number(settings.getItem(UI_SCALE_KEY) ?? NaN);
-  return Number.isFinite(saved) ? saved : null;
-})();
-
-function showUiScale(): void {
-  settingUiScale.value = String(uiScale ?? Math.round(window.devicePixelRatio * 100));
-  settingUiScaleValue.value = `${settingUiScale.valueAsNumber}%`;
-}
-
-function setUiScale(value: number | null): void {
-  uiScale = value;
-  if (value === null) settings.removeItem(UI_SCALE_KEY);
-  else settings.setItem(UI_SCALE_KEY, String(value));
-  showUiScale();
-}
-
-// 動かしている間に倍率を変えると、スライダーそのものの大きさが変わってつまみが逃げるので、離したときに変える。
-settingUiScale.addEventListener("input", () => (settingUiScaleValue.value = `${settingUiScale.valueAsNumber}%`));
-settingUiScale.addEventListener("change", () => setUiScale(settingUiScale.valueAsNumber));
-// Windows の拡大率に従っているときは、倍率が変わったら（画面の大きさが変わる）表示を合わせる。
-window.addEventListener("resize", () => {
-  if (uiScale === null) showUiScale();
-});
-showUiScale();
-
-// メニューバーを隠す。隠すのはメインプロセスで、設定（menu-bar-hidden）が変わると合わせ直す。
-const MENU_HIDDEN_KEY = "menu-bar-hidden";
-const settingMenuHidden = $<HTMLInputElement>("setting-menu-hidden");
-settingMenuHidden.checked = settings.getItem(MENU_HIDDEN_KEY) === "1";
-settingMenuHidden.addEventListener("change", () => {
-  if (settingMenuHidden.checked) settings.setItem(MENU_HIDDEN_KEY, "1");
-  else settings.removeItem(MENU_HIDDEN_KEY);
-});
-
-$<HTMLButtonElement>("setting-window-1080").addEventListener("click", () => window.api.setWindowPixelSize(1920, 1080));
-
 // ---- 設定のウインドウ ----
 
 const settingsDialog = $<HTMLDialogElement>("settings");
@@ -1237,8 +1193,6 @@ function attachSettingReset(control: HTMLElement, label: string, isDefault: () =
     });
 
   resetSelect(settingTheme, DEFAULT_THEME, "テーマ");
-  attachSettingReset(settingUiScale, "画面全体の倍率", () => uiScale === null, () => setUiScale(null));
-  resetCheck(settingMenuHidden, false, "メニューバーを隠す設定");
   resetSelect(settingZoom, String(DEFAULT_ZOOM), "楽譜の表示倍率");
   resetRange(scoreMarginInputs[0], DEFAULT_SCORE_MARGIN, "左の余白");
   resetRange(scoreMarginInputs[1], DEFAULT_SCORE_MARGIN, "右の余白");
@@ -1276,6 +1230,39 @@ settingsResetAll.addEventListener("click", () => {
   }
   refreshSettingResets();
 });
+
+// ---- スクリーンショットの通知 ----
+// 撮って保存するのはメインプロセス（electron/main.ts。F12、Shift+F12）。ここは、保存の結果を右下に出すだけ。
+{
+  const TOAST_MS = 6000;
+  const toast = $<HTMLDivElement>("screenshot-toast");
+  const open = $<HTMLButtonElement>("screenshot-toast-open");
+  let savedPath: string | null = null;
+  let timer: number | undefined;
+  const hide = () => {
+    window.clearTimeout(timer);
+    toast.hidden = true;
+  };
+  open.addEventListener("click", () => {
+    if (savedPath) window.api.revealScreenshot(savedPath);
+    hide();
+    open.blur();
+  });
+  $<HTMLButtonElement>("screenshot-toast-close").addEventListener("click", hide);
+  settingsDialog.addEventListener("close", () => document.body.append(toast));
+  window.api.onScreenshot((filePath) => {
+    savedPath = filePath;
+    $<HTMLSpanElement>("screenshot-toast-title").textContent = `スクリーンショットを${filePath ? "保存しました" : "保存できませんでした"}`;
+    $<HTMLSpanElement>("screenshot-toast-file").textContent = filePath ? (filePath.split(/[\\/]/).pop() ?? "") : "";
+    $<HTMLSpanElement>("screenshot-toast-hint").textContent = filePath ? "クリックで保存先を開く" : "";
+    open.disabled = !filePath;
+    // 設定のウインドウを開いている間は、その外の要素がクリックを受けないので、中へ移す。
+    (settingsDialog.open ? settingsDialog : document.body).append(toast);
+    toast.hidden = false;
+    window.clearTimeout(timer);
+    timer = window.setTimeout(hide, TOAST_MS);
+  });
+}
 
 // 設定のウインドウのタブ。開いていたタブは、ウインドウを閉じても次に開くまで覚えておく。
 const settingsTabs = [...settingsDialog.querySelectorAll<HTMLButtonElement>(".settings-tabs [role='tab']")];
