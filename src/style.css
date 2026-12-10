@@ -205,7 +205,7 @@ input[type="range"]:disabled {
   font-variant-numeric: tabular-nums;
 }
 
-/* 2D / 3D の切り替え。選んでいるほうに色を付ける。 */
+/* 2D / 3D の切り替え。選んでいるほうに色を付ける。押して切り替えるボタン（.toggle。メトロノーム）も、オンの間は同じ色にする。 */
 .view-mode {
   display: flex;
 }
@@ -219,6 +219,8 @@ input[type="range"]:disabled {
   border-left: none;
 }
 
+.toolbar button.toggle[aria-pressed="true"],
+.toolbar button.toggle[aria-pressed="true"]:hover,
 .toolbar .view-mode button[aria-pressed="true"],
 .toolbar .view-mode button[aria-pressed="true"]:hover {
   color: var(--control);

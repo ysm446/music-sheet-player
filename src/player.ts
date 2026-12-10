@@ -36,6 +36,11 @@ const LOOKAHEAD = 0.15;
 const TICK_MS = 25;
 /** 再生開始までの余裕。停止前に予約済みのイベントより後に始めるため LOOKAHEAD より長くする。 */
 const START_DELAY = LOOKAHEAD + 0.1;
+/** メトロノームの音。高さ（Hz。小節の頭／ほかの拍）、大きさ、消えるまでの速さ（秒）。 */
+const CLICK_FREQUENCY = { accent: 1760, beat: 1175 };
+const CLICK_GAIN = { accent: 0.22, beat: 0.14 };
+const CLICK_DECAY = 0.012;
+const CLICK_LENGTH = 0.08;
 /** 同じ音の連打が区切れて聞こえるよう、音の長さを少し縮める。 */
 const LEGATO = 0.95;
 /** スタッカートなどで短く切る音でも、これより短くはしない（秒。速い音符が聞こえなくならないように）。 */
@@ -120,6 +125,11 @@ export class Player {
   /** パートごとの音量（0〜1.5。1 = 楽譜どおり）と、そのためのノード（左右の位置のあとに置く）。 */
   private partVolumes = new Map<number, number>();
   private partGains = new Map<number, GainNode>();
+  /** メトロノームを鳴らすか。 */
+  private metronome = false;
+  private nextBeatIndex = 0;
+  /** 予約済みで、まだ鳴り終わっていないメトロノームの音。 */
+  private clicks = new Set<OscillatorNode>();
   /** 楽器の個体シード（0 = 個体差なし、1〜9999 = パート番号と組み合わせて個体差を付ける）。 */
   private instrumentSeed = 1;
   /** ビブラートの深さの倍率（1 = 既定、0〜2）。 */
@@ -178,6 +188,41 @@ export class Player {
   setMasterVolume(volume: number): void {
     this.masterVolume = Math.min(MAX_MASTER_VOLUME, Math.max(0, volume));
     if (this.master && this.ctx) this.master.gain.setTargetAtTime(this.masterVolume ** 2, this.ctx.currentTime, 0.015);
+  }
+
+  /** メトロノームのオン／オフ。再生中でも切り替えられる（オンにすると、次の拍から鳴る）。 */
+  setMetronome(on: boolean): void {
+    this.metronome = on;
+    if (!on) this.cancelClicks();
+  }
+
+  /** メトロノームの音を 1 つ予約する。空間音響は通さず、全体の音量の手前に入れる。 */
+  private click(ctx: AudioContext, time: number, accent: boolean): void {
+    if (!this.master) return;
+    const start = Math.max(ctx.currentTime, time);
+    const oscillator = ctx.createOscillator();
+    oscillator.frequency.value = accent ? CLICK_FREQUENCY.accent : CLICK_FREQUENCY.beat;
+    const gain = ctx.createGain();
+    gain.gain.setValueAtTime(accent ? CLICK_GAIN.accent : CLICK_GAIN.beat, start);
+    gain.gain.setTargetAtTime(0, start + 0.002, CLICK_DECAY);
+    oscillator.connect(gain).connect(this.master);
+    oscillator.onended = () => {
+      gain.disconnect();
+      this.clicks.delete(oscillator);
+    };
+    this.clicks.add(oscillator);
+    oscillator.start(start);
+    oscillator.stop(start + CLICK_LENGTH);
+  }
+
+  /** 予約済みのメトロノームの音を取り消す。 */
+  private cancelClicks(): void {
+    for (const oscillator of this.clicks) {
+      oscillator.onended = null;
+      oscillator.stop();
+      oscillator.disconnect();
+    }
+    this.clicks.clear();
   }
 
   /** パートの音量（0〜1.5。1 = 楽譜どおり）。全体の音量と同じく、振幅は値の 2 乗に比例させる。 */
@@ -453,6 +498,9 @@ export class Player {
     this.startCtxTime = this.ctx.currentTime + START_DELAY;
     this.nextEventIndex = this.events.findIndex((e) => (e.on || e.pedal) && e.time >= this.startSongTime);
     if (this.nextEventIndex < 0) this.nextEventIndex = this.events.length;
+    const beats = this.performance.beats;
+    this.nextBeatIndex = beats.findIndex((beat) => beat.time >= this.startSongTime - 1e-6);
+    if (this.nextBeatIndex < 0) this.nextBeatIndex = beats.length;
     // 途中から再生する場合は、その位置でのペダルの状態から始める。
     const pedalAtStart = new Map<number, boolean>();
     for (const e of this.events.slice(0, this.nextEventIndex)) if (e.pedal) pedalAtStart.set(e.partIndex, e.on);
@@ -577,6 +625,7 @@ export class Player {
       this.timer = undefined;
     }
     this.postAll({ type: "silence" });
+    this.cancelClicks();
     if (!keepTail) this.acoustics?.clear();
     this.pedalDown.clear();
   }
@@ -612,6 +661,12 @@ export class Player {
         velocity = Math.min(127, Math.max(1, Math.round(velocity * beatMul * randMul)));
       }
       this.sendNote(e.partIndex, e.key, velocity, e.on, time, e.slurFrom, e.stroke === undefined ? undefined : e.stroke / this.rate, bowed ? e.bite : undefined, e.spiccato);
+    }
+
+    // メトロノーム。オフの間も拍の位置は進めておき、オンにしたら次の拍から鳴らす。
+    while (this.nextBeatIndex < perf.beats.length && perf.beats[this.nextBeatIndex].time <= horizon) {
+      const beat = perf.beats[this.nextBeatIndex++];
+      if (this.metronome) this.click(ctx, this.startCtxTime + (beat.time - this.startSongTime) / this.rate, beat.accent);
     }
 
     if (this.position >= perf.totalTime + 0.5) {

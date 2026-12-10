@@ -83,6 +83,14 @@ export interface MeasureMark {
   rehearsal?: string;
 }
 
+/** メトロノームの 1 拍。 */
+export interface Beat {
+  /** 演奏時刻（秒）。 */
+  time: number;
+  /** 小節の頭の拍か。 */
+  accent: boolean;
+}
+
 export interface Performance {
   parts: Part[];
   notes: NoteEvent[];
@@ -91,6 +99,8 @@ export interface Performance {
   steps: Step[];
   /** 小節の始まり（時刻順）。再生位置のスライダーの目盛りに使う。 */
   measures: MeasureMark[];
+  /** メトロノームの拍（時刻順）。 */
+  beats: Beat[];
   totalTime: number;
   /** 曲頭のテンポ（BPM）。テンポ変更の基準にする。 */
   initialBpm: number;
@@ -122,6 +132,37 @@ function drumKey(note: Note, instrument: Instrument, fallback: number): number {
 }
 
 /**
+ * メトロノームの拍の時刻を作る。拍は拍子の分母の音符ごと（4/4 なら 4 分音符）。
+ * 8 分の 6・9・12 拍子は、付点 4 分音符ごと（1 小節に 2・3・4 拍）。
+ * 曲の頭の短い小節（アウフタクト）は、次の小節の頭から逆に数えた位置に拍を置く。
+ */
+function buildBeats(
+  steps: Step[],
+  spans: { enrolled: number; duration: number; numerator: number; denominator: number }[],
+): Beat[] {
+  const beats: Beat[] = [];
+  let stepIndex = 0;
+  // 位置（全音符単位）を演奏時刻に直す。位置と位置の間は、手前の位置のテンポで進む（buildPerformance と同じ数え方）。
+  const timeAt = (enrolled: number): number => {
+    while (stepIndex + 1 < steps.length && steps[stepIndex + 1].enrolledTime <= enrolled + 1e-9) stepIndex++;
+    const step = steps[stepIndex];
+    return step.time + Math.max(0, enrolled - step.enrolledTime) * (240 / step.bpm);
+  };
+  spans.forEach((span, i) => {
+    const compound = span.denominator === 8 && span.numerator >= 6 && span.numerator % 3 === 0;
+    const beat = compound ? 3 / 8 : 1 / span.denominator;
+    const end = i + 1 < spans.length ? spans[i + 1].enrolled : span.enrolled + span.duration;
+    const length = end - span.enrolled;
+    const pickup = i === 0 && length < span.numerator / span.denominator - 1e-6;
+    const offset = pickup ? length - Math.floor(length / beat + 1e-6) * beat : 0;
+    for (let k = 0; span.enrolled + offset + k * beat < end - 1e-6; k++) {
+      beats.push({ time: timeAt(span.enrolled + offset + k * beat), accent: k === 0 && !pickup });
+    }
+  });
+  return beats;
+}
+
+/**
  * OSMD のカーソル（イテレーター）で楽譜を先頭から走査し、演奏イベント列を作る。
  * 表示と同じデータから作るので、楽譜と音がずれない。
  */
@@ -135,6 +176,8 @@ export function buildPerformance(osmd: OpenSheetMusicDisplay): Performance {
   const notes: NoteEvent[] = [];
   const steps: Step[] = [];
   const measures: MeasureMark[] = [];
+  /** 小節ごとの、始まりの位置（反復展開後、全音符単位）、長さ、拍子。拍の時刻を作るのに使う。 */
+  const spans: { enrolled: number; duration: number; numerator: number; denominator: number }[] = [];
   let measureIndex = -1;
   const slurs = new Map<Note["ParentVoiceEntry"]["ParentVoice"], {
     previous: NoteEvent; nextSource: number; endSource: number;
@@ -173,6 +216,13 @@ export function buildPerformance(osmd: OpenSheetMusicDisplay): Performance {
       const measure = it.CurrentMeasure;
       const rehearsal = measure?.rehearsalExpression?.label?.trim();
       measures.push({ time: seconds, number: measure?.MeasureNumber ?? measureIndex + 1, ...(rehearsal ? { rehearsal } : {}) });
+      const signature = measure?.ActiveTimeSignature;
+      spans.push({
+        enrolled: timestamp,
+        duration: measure?.Duration?.RealValue ?? 1,
+        numerator: signature?.Numerator || 4,
+        denominator: signature?.Denominator || 4,
+      });
     }
 
     for (const voiceEntry of it.CurrentVoiceEntries) {
@@ -262,6 +312,7 @@ export function buildPerformance(osmd: OpenSheetMusicDisplay): Performance {
     pedals: pedals.events,
     steps,
     measures,
+    beats: buildBeats(steps, spans),
     totalTime,
     initialBpm: steps[0]?.bpm ?? DEFAULT_BPM,
   };

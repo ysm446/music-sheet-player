@@ -26,6 +26,7 @@ const timeLabel = $<HTMLSpanElement>("time");
 const tempoInput = $<HTMLInputElement>("tempo");
 const tempoLabel = $<HTMLSpanElement>("tempo-value");
 const tempoResetButton = $<HTMLButtonElement>("tempo-reset");
+const metronomeButton = $<HTMLButtonElement>("metronome");
 const zoomOutButton = $<HTMLButtonElement>("zoom-out");
 const zoomInButton = $<HTMLButtonElement>("zoom-in");
 const zoomLabel = $<HTMLSpanElement>("zoom-value");
@@ -1381,6 +1382,22 @@ seekInput.addEventListener("input", () => {
 seekInput.addEventListener("change", () => {
   seeking = false;
   void player.seek(Number(seekInput.value)).then(updateButtons);
+});
+
+// ---- メトロノーム ----
+
+const METRONOME_KEY = "metronome";
+
+function setMetronome(on: boolean): void {
+  metronomeButton.setAttribute("aria-pressed", String(on));
+  metronomeButton.title = on ? "メトロノーム（オン）" : "メトロノーム（オフ）";
+  player.setMetronome(on);
+}
+setMetronome(settings.getItem(METRONOME_KEY) === "1");
+metronomeButton.addEventListener("click", () => {
+  const on = metronomeButton.getAttribute("aria-pressed") !== "true";
+  setMetronome(on);
+  settings.setItem(METRONOME_KEY, on ? "1" : "0");
 });
 
 // ---- 楽譜のクリックで再生位置を移動 ----
