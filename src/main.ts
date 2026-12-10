@@ -7,6 +7,7 @@ import { Score3D, SCORE_3D_EFFECTS, SCORE_3D_LAYOUTS, type Score3DEffect, type S
 import { drawScoreMarks, markClass, SCORE_MARKS } from "./score-marks";
 import { settings } from "./settings";
 import { DEFAULT_THEME, isThemeId, THEMES, type ThemeId } from "./theme";
+import { initTooltips } from "./tooltip";
 import { InstrumentPanel, visualNote as visualNoteFor } from "./visual";
 import "./style.css";
 
@@ -17,6 +18,7 @@ function $<T extends HTMLElement>(id: string): T {
 }
 
 document.body.insertAdjacentHTML("afterbegin", instrumentIcons);
+initTooltips();
 
 const playButton = $<HTMLButtonElement>("play");
 const stopButton = $<HTMLButtonElement>("stop");

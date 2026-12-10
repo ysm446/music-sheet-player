@@ -598,6 +598,24 @@ input[type="range"]:disabled {
   display: none;
 }
 
+/* マウスを乗せたときの説明（src/tooltip.ts）。OS のツールチップの代わりに出す。 */
+.tooltip {
+  position: fixed;
+  inset: auto;
+  margin: 0;
+  max-width: 320px;
+  padding: 4px 8px;
+  border: none;
+  border-radius: 4px;
+  background: var(--text);
+  color: var(--panel);
+  font-size: 12px;
+  line-height: 1.5;
+  box-shadow: 0 2px 8px rgb(0 0 0 / 25%);
+  pointer-events: none;
+  overflow: hidden;
+}
+
 /* スクリーンショット（F12）を保存したときの通知。クリックで保存先を開く。 */
 .screenshot-toast {
   position: fixed;
