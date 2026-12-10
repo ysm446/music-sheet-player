@@ -641,18 +641,18 @@ function renderParts(perf: Performance, scoreName: string, partSounds: string[])
       name.className = "part-name";
       // 打楽器の物理モデルはまだないので、音は出ない。
       name.textContent = part.isDrum ? `${part.name}（打楽器・音なし）` : part.name;
-      // オン／オフ: このパートを鳴らすか。ソロ: 押したパートだけを鳴らす（複数のパートで押せる）。
-      const onButton = document.createElement("button");
-      onButton.type = "button";
-      onButton.className = "part-switch";
-      onButton.setAttribute("role", "switch");
-      onButton.setAttribute("aria-checked", "true");
-      onButton.setAttribute("aria-label", `${part.name} を鳴らす`);
-      onButton.title = "オン／オフ（オフにすると、このパートを鳴らさない）";
-      onButton.addEventListener("click", () => {
-        const on = onButton.getAttribute("aria-checked") !== "true";
-        onButton.setAttribute("aria-checked", String(on));
-        player.setMuted(part.index, !on);
+      // ミュート: 押したパートを鳴らさない。ソロ: 押したパートだけを鳴らす（どちらも複数のパートで押せる）。
+      const muteButton = document.createElement("button");
+      muteButton.type = "button";
+      muteButton.className = "part-mute";
+      muteButton.textContent = "M";
+      muteButton.setAttribute("aria-pressed", "false");
+      muteButton.setAttribute("aria-label", `${part.name} をミュートにする`);
+      muteButton.title = "ミュート（押したパートを鳴らさない）";
+      muteButton.addEventListener("click", () => {
+        const muted = muteButton.getAttribute("aria-pressed") !== "true";
+        muteButton.setAttribute("aria-pressed", String(muted));
+        player.setMuted(part.index, muted);
         updatePartStates();
       });
       const soloButton = document.createElement("button");
@@ -702,7 +702,8 @@ function renderParts(perf: Performance, scoreName: string, partSounds: string[])
       showInstrument(part.isDrum ? "drum" : initialEngine);
       icon.append(glyph);
       name.title = name.textContent;
-      row.append(icon, name, onButton, ensembleButton, soloButton);
+      // 「合」は擦弦楽器のパートにしか出ないので左に置き、M と S の位置がパートごとにずれないようにする。
+      row.append(icon, name, ensembleButton, muteButton, soloButton);
       li.dataset.part = String(part.index);
       li.append(row);
       if (!part.isDrum) {
