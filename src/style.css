@@ -580,8 +580,16 @@ input[type="range"]:disabled {
   outline-offset: 2px;
 }
 
-/* パートの左右の位置。中央が基準なので、つまみより左に色は付けない。 */
+/* パートの音量と左右の位置。1 行に並べる。 */
+.part-mix {
+  display: flex;
+  gap: 10px;
+}
+
+.part-volume,
 .part-pan {
+  flex: 1;
+  min-width: 0;
   display: flex;
   align-items: center;
   gap: 6px;
@@ -589,19 +597,15 @@ input[type="range"]:disabled {
   color: var(--muted);
 }
 
+.part-volume input,
 .part-pan input {
   flex: 1;
   min-width: 0;
 }
 
+/* 左右の位置は中央が基準なので、つまみより左に色は付けない。 */
 .part-pan input[type="range"]::-webkit-slider-runnable-track {
   background: var(--control-border);
-}
-
-.part-pan output {
-  width: 38px;
-  text-align: right;
-  font-variant-numeric: tabular-nums;
 }
 
 /* 楽器とモデルのプルダウンを 1 行に並べる。モデルの欄は狭くする。 */

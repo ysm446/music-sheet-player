@@ -484,6 +484,11 @@ function panKey(scoreName: string, partIndex: number): string {
   return `pan:${scoreName}:${partIndex}`;
 }
 
+/** パートの音量（0〜150。100 = 楽譜どおり）も、楽譜のファイル名とパートごとに覚えておく。 */
+function partVolumeKey(scoreName: string, partIndex: number): string {
+  return `part-volume:${scoreName}:${partIndex}`;
+}
+
 /** パートの合奏（アンサンブル）設定も、楽譜のファイル名とパートごとに覚えておく。 */
 function ensembleKey(scoreName: string, partIndex: number): string {
   return `ensemble:${scoreName}:${partIndex}`;
@@ -692,20 +697,48 @@ function renderParts(perf: Performance, scoreName: string, partSounds: string[])
         engineRow.append(instrumentSelect, modelSelect);
         li.append(engineRow);
 
+        // 音量と左右の位置は、欄を増やさないように 1 行に並べる。数値は出さず、マウスを乗せたときの説明に入れる。
+        const mixRow = document.createElement("div");
+        mixRow.className = "part-mix";
+
+        // 音量。ダブルクリックで 100%（楽譜どおり）に戻す。
+        const volumeRow = document.createElement("label");
+        volumeRow.className = "part-volume";
+        const volume = document.createElement("input");
+        volume.type = "range";
+        volume.min = "0";
+        volume.max = "150";
+        volume.step = "5";
+        volume.setAttribute("aria-label", `${part.name} の音量`);
+        const applyVolume = (value: number) => {
+          volume.value = String(value);
+          volumeRow.title = `このパートの音量: ${volume.valueAsNumber}%（ダブルクリックで 100% に戻す）`;
+          player.setPartVolume(part.index, volume.valueAsNumber / 100);
+        };
+        const savedVolume = Number(settings.getItem(partVolumeKey(scoreName, part.index)) ?? "100");
+        applyVolume(Number.isFinite(savedVolume) ? savedVolume : 100);
+        volume.addEventListener("input", () => {
+          applyVolume(volume.valueAsNumber);
+          settings.setItem(partVolumeKey(scoreName, part.index), volume.value);
+        });
+        volume.addEventListener("dblclick", () => {
+          settings.removeItem(partVolumeKey(scoreName, part.index));
+          applyVolume(100);
+        });
+        volumeRow.append("音量", volume);
+
         // 左右の位置。ダブルクリックで既定の位置（バイオリン以外は中央）に戻す。
         const panRow = document.createElement("label");
         panRow.className = "part-pan";
-        panRow.title = "このパートの左右の位置（ダブルクリックで既定の位置に戻す）";
         const pan = document.createElement("input");
         pan.type = "range";
         pan.min = "-100";
         pan.max = "100";
         pan.step = "5";
         pan.setAttribute("aria-label", `${part.name} の左右の位置`);
-        const panValue = document.createElement("output");
         const applyPan = (value: number) => {
           pan.value = String(value);
-          panValue.value = panLabel(pan.valueAsNumber);
+          panRow.title = `このパートの左右の位置: ${panLabel(pan.valueAsNumber)}（ダブルクリックで既定の位置に戻す）`;
           player.setPan(part.index, pan.valueAsNumber / 100);
         };
         const savedPan = settings.getItem(panKey(scoreName, part.index));
@@ -718,8 +751,9 @@ function renderParts(perf: Performance, scoreName: string, partSounds: string[])
           settings.removeItem(panKey(scoreName, part.index));
           applyPan(defaultPan(currentEngine, part.index));
         });
-        panRow.append("左右", pan, panValue);
-        li.append(panRow);
+        panRow.append("左右", pan);
+        mixRow.append(volumeRow, panRow);
+        li.append(mixRow);
       }
       return li;
     }),

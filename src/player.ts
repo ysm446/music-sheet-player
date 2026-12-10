@@ -117,6 +117,9 @@ export class Player {
   /** パートごとの左右の位置（-1 = 左、0 = 中央、1 = 右）と、そのためのノード。 */
   private pans = new Map<number, number>();
   private panners = new Map<number, StereoPannerNode>();
+  /** パートごとの音量（0〜1.5。1 = 楽譜どおり）と、そのためのノード（左右の位置のあとに置く）。 */
+  private partVolumes = new Map<number, number>();
+  private partGains = new Map<number, GainNode>();
   /** 楽器の個体シード（0 = 個体差なし、1〜9999 = パート番号と組み合わせて個体差を付ける）。 */
   private instrumentSeed = 1;
   /** ビブラートの深さの倍率（1 = 既定、0〜2）。 */
@@ -175,6 +178,14 @@ export class Player {
   setMasterVolume(volume: number): void {
     this.masterVolume = Math.min(MAX_MASTER_VOLUME, Math.max(0, volume));
     if (this.master && this.ctx) this.master.gain.setTargetAtTime(this.masterVolume ** 2, this.ctx.currentTime, 0.015);
+  }
+
+  /** パートの音量（0〜1.5。1 = 楽譜どおり）。全体の音量と同じく、振幅は値の 2 乗に比例させる。 */
+  setPartVolume(partIndex: number, volume: number): void {
+    const value = Math.min(MAX_MASTER_VOLUME, Math.max(0, volume));
+    this.partVolumes.set(partIndex, value);
+    const gain = this.partGains.get(partIndex);
+    if (gain && this.ctx) gain.gain.setTargetAtTime(value ** 2, this.ctx.currentTime, 0.015);
   }
 
   /** パートの左右の位置（-1 = 左、0 = 中央、1 = 右）。 */
@@ -248,7 +259,7 @@ export class Player {
   private ensureContext(): Promise<AudioContext> {
     this.ctxReady ??= (async () => {
       const ctx = new AudioContext();
-      // 出口: 音源 → パートごとの左右の位置 → 空間音響 → 全体の音量 → リミッター → 出力。
+      // 出口: 音源 → パートごとの左右の位置 → パートごとの音量 → 空間音響 → 全体の音量 → リミッター → 出力。
       const limiterInput = ctx.createGain();
       limiterInput.gain.value = 1 / LIMITER_RANGE;
       const limiter = ctx.createWaveShaper();
@@ -272,14 +283,18 @@ export class Player {
     return this.ctxReady;
   }
 
-  /** パートの左右の位置を付けるノード。なければ作る。 */
+  /** パートの左右の位置を付けるノード。なければ、パートの音量のノードと一緒に作る。 */
   private panner(ctx: AudioContext, partIndex: number): StereoPannerNode {
     let panner = this.panners.get(partIndex);
     if (!panner) {
       panner = ctx.createStereoPanner();
       panner.pan.value = this.pans.get(partIndex) ?? 0;
-      if (this.acoustics) panner.connect(this.acoustics.input);
+      const gain = ctx.createGain();
+      gain.gain.value = (this.partVolumes.get(partIndex) ?? 1) ** 2;
+      panner.connect(gain);
+      if (this.acoustics) gain.connect(this.acoustics.input);
       this.panners.set(partIndex, panner);
+      this.partGains.set(partIndex, gain);
     }
     return panner;
   }
@@ -377,11 +392,14 @@ export class Player {
     this.solo.clear();
     this.setVisualPart(null);
     this.engines.clear();
-    // 前の楽譜の音源と左右の位置を捨てる。新しい楽譜の音源は、パートの音源が決まったとき（setEngine）に作る。
+    // 前の楽譜の音源と左右の位置、音量を捨てる。新しい楽譜の音源は、パートの音源が決まったとき（setEngine）に作る。
     for (const key of [...this.nodes.keys()]) this.disposeNode(key);
     for (const panner of this.panners.values()) panner.disconnect();
     this.panners.clear();
     this.pans.clear();
+    for (const gain of this.partGains.values()) gain.disconnect();
+    this.partGains.clear();
+    this.partVolumes.clear();
   }
 
   getEngine(partIndex: number): Engine {
