@@ -55,48 +55,6 @@ export type Score3DEffect = (typeof SCORE_3D_EFFECTS)[number];
 export const SCORE_3D_LAYOUTS = ["flow", "rows"] as const;
 export type Score3DLayout = (typeof SCORE_3D_LAYOUTS)[number];
 
-/**
- * 再生位置の光の幕のシェーダー。板を 2 枚使う。1 枚は楽譜と直角に立っていて（斜めから見える）、
- * もう 1 枚は楽譜の面に沿った細い帯（FRONT。正面から見ると、直角の板は線にしか見えないので）。
- * vDist は、直角の板では楽譜の面からの距離、帯では再生位置からの左右の距離。
- * vUv.y は下端 0 〜 上端 1。色はテーマの再生位置の色。背景が明るいテーマでも見えるように、加算ではなく
- * ふつうの重ね方にして、明るさは不透明度で付ける。
- */
-const GATE_VERTEX_SHADER = /* glsl */ `
-  varying vec2 vUv;
-  varying float vDist;
-  void main() {
-    vUv = uv;
-    vec4 world = modelMatrix * vec4(position, 1.0);
-    #ifdef FRONT
-      vDist = world.x - modelMatrix[3].x;
-    #else
-      vDist = world.z;
-    #endif
-    gl_Position = projectionMatrix * viewMatrix * world;
-  }
-`;
-const GATE_FRAGMENT_SHADER = /* glsl */ `
-  uniform vec3 uColor;
-  uniform float uTime;
-  varying vec2 vUv;
-  varying float vDist;
-  void main() {
-    // 上下の端へ向かって消える。
-    float vertical = smoothstep(0.0, 0.24, vUv.y) * smoothstep(1.0, 0.76, vUv.y);
-    // ゆっくりした明滅。
-    float pulse = 1.0 + 0.12 * sin(uTime * 2.2);
-    #ifdef FRONT
-      // 再生位置の細い線（芯）と、左右へ消えるにじみ。
-      float alpha = vertical * (0.55 * exp(-vDist * vDist / 1.6) + 0.2 * exp(-abs(vDist) / 3.5) * pulse);
-    #else
-      // 楽譜の面の細い線（芯）と、そのまわりの淡い幕。幕は手前と奥へ向かって消える。
-      float alpha = vertical * (0.6 * exp(-vDist * vDist / 3.0) + 0.3 * exp(-abs(vDist) / 13.0) * pulse);
-    #endif
-    gl_FragColor = vec4(uColor, alpha);
-  }
-`;
-
 /** 図形の種類（頂点ごとに持つ）。動かないもの 2 種と、再生位置が通ると消えるもの 2 種。 */
 const KIND_STAFF = 0; // 五線
 const KIND_FIXED = 1; // 小節線、音部記号、調号、拍子記号、括弧
@@ -120,8 +78,11 @@ const WIPE_MIN_WIDTH = 24;
 /** 図形をまとめる単位の幅。画面の外のまとまりは描かれない。 */
 const CHUNK_WIDTH = 3000;
 const VERTICAL_FOV = 38;
-/** 光の幕を、五線の範囲から上下にはみ出させる長さのもと。 */
+/** 再生位置の線を、五線の範囲から上下にはみ出させる長さのもと。 */
 const GATE_MARGIN = 60;
+/** 再生位置の線の太さ（SVG の単位。五線の線の間隔が 10）と不透明度。 */
+const GATE_WIDTH = 3;
+const GATE_OPACITY = 0.85;
 /** 段で並べるとき、画面の 1 画素あたりの楽譜の大きさを決める倍率（1 で、SVG の単位 1 がほぼ 1 画素）と、段の幅の範囲。 */
 const ROWS_SCALE = 1.15;
 const ROWS_MIN_WIDTH = 600;
@@ -695,9 +656,8 @@ export class Score3D {
   private readonly camera = new THREE.PerspectiveCamera(VERTICAL_FOV, 1, 10, 100000);
   private readonly controls: OrbitControls;
   private readonly material: THREE.ShaderMaterial;
-  private readonly gate: THREE.Mesh<THREE.PlaneGeometry, THREE.ShaderMaterial>;
-  /** 再生位置の光の幕のうち、楽譜の面に沿った細い帯。 */
-  private readonly gateFront: THREE.Mesh<THREE.PlaneGeometry, THREE.ShaderMaterial>;
+  /** 再生位置の線（楽譜の面に沿った細い板）。 */
+  private readonly gate: THREE.Mesh<THREE.PlaneGeometry, THREE.MeshBasicMaterial>;
   /** 文字（画像を貼った四角）用。uniform は material と同じものを使う。 */
   private readonly textMaterial: THREE.ShaderMaterial;
   private readonly meshes: THREE.Mesh[] = [];
@@ -773,39 +733,15 @@ export class Score3D {
       defines: { USE_ATLAS: 1 },
       uniforms: { ...this.material.uniforms, uAtlas: { value: null } },
     });
-    // 再生位置に立つ、楽譜と直角の光の幕。音符はここを通ると消え始める。
-    // 楽譜の面（z = 0）に細く明るい線があり、手前と奥、上下の端へ向かって透けて消える（矩形の輪郭を見せない）。
+    // 再生位置の線。楽譜の面に沿った、濃い 1 本の線にする。音符はここを通ると消え始める。
+    // （楽譜と直角に立つ淡い幕と、線のまわりのにじみもあったが、線だけで十分との判断でやめた。）
     this.gate = new THREE.Mesh(
       new THREE.PlaneGeometry(1, 1),
-      new THREE.ShaderMaterial({
-        vertexShader: GATE_VERTEX_SHADER,
-        fragmentShader: GATE_FRAGMENT_SHADER,
-        transparent: true,
-        side: THREE.DoubleSide,
-        depthWrite: false,
-        uniforms: { uColor: { value: new THREE.Color() }, uTime: { value: 0 } },
-      }),
+      new THREE.MeshBasicMaterial({ transparent: true, opacity: GATE_OPACITY, side: THREE.DoubleSide, depthWrite: false }),
     );
-    this.gate.rotation.y = Math.PI / 2;
     this.gate.visible = false;
     this.gate.renderOrder = 1;
     this.scene.add(this.gate);
-    // 色と時刻は、直角の板と同じ値を使う。
-    this.gateFront = new THREE.Mesh(
-      new THREE.PlaneGeometry(1, 1),
-      new THREE.ShaderMaterial({
-        vertexShader: GATE_VERTEX_SHADER,
-        fragmentShader: GATE_FRAGMENT_SHADER,
-        transparent: true,
-        side: THREE.DoubleSide,
-        depthWrite: false,
-        defines: { FRONT: 1 },
-        uniforms: this.gate.material.uniforms,
-      }),
-    );
-    this.gateFront.visible = false;
-    this.gateFront.renderOrder = 1;
-    this.scene.add(this.gateFront);
 
     this.controls = new OrbitControls(this.camera, this.renderer.domElement);
     // 注視点は再生位置に付いていくので、ドラッグでの平行移動はさせない。
@@ -954,7 +890,6 @@ export class Score3D {
     this.rows = rows;
     this.bounds.copy(built.bounds);
     this.gate.visible = true;
-    this.gateFront.visible = true;
 
     this.fitDistance();
     this.lastTargetX = this.playX(this.getTime());
@@ -1007,7 +942,6 @@ export class Score3D {
     this.textMaterial.uniforms.uAtlas.value = null;
     this.stepTimes = [];
     this.gate.visible = false;
-    this.gateFront.visible = false;
     this.render();
   }
 
@@ -1021,7 +955,7 @@ export class Score3D {
     (uniforms.uStaff.value as THREE.Color).set(colors.staffLine);
     (uniforms.uBackground.value as THREE.Color).set(colors.background);
     (uniforms.uAccent.value as THREE.Color).set(colors.accent);
-    (this.gate.material.uniforms.uColor.value as THREE.Color).set(colors.accent);
+    this.gate.material.color.set(colors.accent);
     this.scene.background = new THREE.Color(colors.background);
     this.render();
   }
@@ -1141,11 +1075,8 @@ export class Score3D {
       this.material.uniforms.uPlay.value = targetX + this.lag;
       const { x, row } = this.locate(targetX + this.lag);
       const gateHeight = row.height + GATE_MARGIN * 1.4;
-      this.gate.position.set(x, row.centerY, 20);
-      this.gate.scale.set(70, gateHeight, 1);
-      this.gateFront.position.set(x, row.centerY, 0.5);
-      this.gateFront.scale.set(30, gateHeight, 1);
-      this.gate.material.uniforms.uTime.value = window.performance.now() / 1000;
+      this.gate.position.set(x, row.centerY, 0.5);
+      this.gate.scale.set(GATE_WIDTH, gateHeight, 1);
       // カメラと注視点を、再生位置と一緒に動かす（ドラッグで変えた向きと距離は保つ）。
       if (this.mode === "rows") {
         // 段が変わると行き先が 1 段ぶん変わるので、そこへなめらかに寄せる。左右には動かさない。
