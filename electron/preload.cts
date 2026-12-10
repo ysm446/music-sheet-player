@@ -24,4 +24,5 @@ contextBridge.exposeInMainWorld("api", {
   loadSettings: (): unknown => ipcRenderer.sendSync("settings:load"),
   setSetting: (key: string, value: string | null) => ipcRenderer.send("settings:set", key, value),
   importSettings: (values: Record<string, string>) => ipcRenderer.send("settings:import", values),
+  setWindowPixelSize: (width: number, height: number) => ipcRenderer.send("window:pixel-size", width, height),
 });

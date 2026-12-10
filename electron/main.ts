@@ -1,4 +1,4 @@
-import { app, BrowserWindow, dialog, ipcMain, Menu, type MenuItemConstructorOptions } from "electron";
+import { app, BrowserWindow, dialog, ipcMain, Menu, screen, type Display, type MenuItemConstructorOptions } from "electron";
 import { execFile } from "node:child_process";
 import { existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
@@ -333,6 +333,13 @@ function registerIpc(): void {
     if (typeof value === "string") settings[key] = value;
     else delete settings[key];
     scheduleSaveSettings();
+    if (key === UI_SCALE_KEY) applyUiScale();
+    if (key === MENU_HIDDEN_KEY) applyMenuBar();
+  });
+  ipcMain.on("window:pixel-size", (_event, width: unknown, height: unknown) => {
+    if (typeof width !== "number" || typeof height !== "number") return;
+    if (!(width >= 320 && width <= 7680 && height >= 240 && height <= 4320)) return;
+    setWindowPixelSize(width, height);
   });
   ipcMain.on("settings:import", (_event, values: unknown) => {
     if (settingsExist || !values || typeof values !== "object") return;
@@ -348,10 +355,97 @@ function registerIpc(): void {
   });
 }
 
+// ---- 画面全体の倍率 ----
+// 設定の ui-scale は、実際の画素に対する倍率（%）。100 なら、CSS の 1px が画面の 1 画素になる。
+// 保存がなければ Windows の拡大率に従う（何もしないのと同じ）。
+// Electron の倍率（zoomFactor）は Windows の拡大率に掛かるので、Windows の拡大率で割って渡す。
+
+const UI_SCALE_KEY = "ui-scale";
+const MIN_UI_SCALE = 50;
+const MAX_UI_SCALE = 300;
+
+function uiZoomFactor(display: Display): number {
+  const percent = Number(settings[UI_SCALE_KEY]);
+  if (!Number.isFinite(percent) || percent < MIN_UI_SCALE || percent > MAX_UI_SCALE) return 1;
+  return percent / 100 / display.scaleFactor;
+}
+
+function applyUiScale(): void {
+  const win = mainWindow;
+  if (!win) return;
+  const factor = uiZoomFactor(screen.getDisplayMatching(win.getBounds()));
+  if (Math.abs(win.webContents.getZoomFactor() - factor) > 1e-4) win.webContents.setZoomFactor(factor);
+}
+
+/** メニューバーを隠す設定。隠している間も、Alt を押すと出る。メニューのショートカットは隠していても使える。 */
+const MENU_HIDDEN_KEY = "menu-bar-hidden";
+
+function applyMenuBar(): void {
+  const win = mainWindow;
+  if (!win) return;
+  const hidden = settings[MENU_HIDDEN_KEY] === "1";
+  win.setAutoHideMenuBar(hidden);
+  win.setMenuBarVisibility(!hidden);
+}
+
+/**
+ * ウインドウの大きさを Windows の API で合わせる PowerShell のスクリプト。タイトルバーより下の領域を、画素で数えた大きさにする。
+ * Electron は大きさを「Windows の拡大率を掛ける前の整数」で扱うので、拡大率が 150% などのときは 1〜3 画素ずれる。
+ */
+const PIXEL_SIZE_SCRIPT = `
+param([long]$Handle, [int]$Width, [int]$Height)
+Add-Type @'
+using System;
+using System.Runtime.InteropServices;
+public static class PixelSize {
+  [StructLayout(LayoutKind.Sequential)] public struct RECT { public int L, T, R, B; }
+  [DllImport("user32.dll")] public static extern IntPtr SetProcessDpiAwarenessContext(IntPtr value);
+  [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out RECT r);
+  [DllImport("user32.dll")] public static extern bool GetClientRect(IntPtr h, out RECT r);
+  [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr h, IntPtr after, int x, int y, int cx, int cy, uint flags);
+}
+'@
+[void][PixelSize]::SetProcessDpiAwarenessContext([IntPtr](-4))
+$h = [IntPtr]$Handle
+$w = New-Object PixelSize+RECT
+$c = New-Object PixelSize+RECT
+[void][PixelSize]::GetWindowRect($h, [ref]$w)
+[void][PixelSize]::GetClientRect($h, [ref]$c)
+$cx = ($w.R - $w.L) + $Width - ($c.R - $c.L)
+$cy = ($w.B - $w.T) + $Height - ($c.B - $c.T)
+[void][PixelSize]::SetWindowPos($h, [IntPtr]::Zero, 0, 0, $cx, $cy, 0x16)
+`;
+
+/**
+ * タイトルバーより下の領域（メニューバーと中身。メニューバーを隠していれば中身だけ）を、実際の画素で指定した大きさにする。
+ * 録画用。録画ソフトがウインドウを録るときの範囲に合わせている。
+ */
+function setWindowPixelSize(width: number, height: number): void {
+  const win = mainWindow;
+  if (!win) return;
+  if (win.isFullScreen()) win.setFullScreen(false);
+  if (win.isMaximized()) win.unmaximize();
+  // まず Electron でおおよその大きさにする（Windows 以外はここまで）。
+  const scale = screen.getDisplayMatching(win.getBounds()).scaleFactor;
+  win.setContentSize(Math.round(width / scale), Math.round(height / scale));
+  if (process.platform !== "win32") return;
+  const handle = win.getNativeWindowHandle();
+  const hwnd = handle.length >= 8 ? handle.readBigUInt64LE(0) : BigInt(handle.readUInt32LE(0));
+  const script = `& { ${PIXEL_SIZE_SCRIPT} } ${hwnd} ${Math.round(width)} ${Math.round(height)}`;
+  const encoded = Buffer.from(script, "utf16le").toString("base64");
+  execFile("powershell.exe", ["-NoProfile", "-NonInteractive", "-EncodedCommand", encoded], { windowsHide: true }, (error) => {
+    if (error) console.error("ウインドウの大きさを画素単位で合わせられませんでした", error);
+  });
+}
+
 function createWindow(): void {
+  // 起動時の大きさは、倍率を変えても画面に入る量が同じになるようにする（Windows の拡大率に従うなら 1920×1080）。
+  // 倍率を 100% にしていれば、実際の画素で 1920×1080 になる。
+  const display = screen.getPrimaryDisplay();
+  const zoomFactor = uiZoomFactor(display);
   const win = new BrowserWindow({
-    width: 1920,
-    height: 1080,
+    width: Math.min(Math.round(1920 * zoomFactor), display.workAreaSize.width),
+    height: Math.min(Math.round(1080 * zoomFactor), display.workAreaSize.height),
     title: "Music Sheet Player",
     icon: path.join(here, "..", "public", process.platform === "win32" ? "app-icon.ico" : "app-icon.png"),
     webPreferences: {
@@ -360,10 +454,15 @@ function createWindow(): void {
       nodeIntegration: false,
       // ウィンドウが裏にあってもタイマーを間引かせない（音の予約が遅れて途切れるのを防ぐ）
       backgroundThrottling: false,
+      zoomFactor,
     },
   });
   mainWindow = win;
   win.on("closed", () => (mainWindow = undefined));
+  applyMenuBar();
+  // 読み込みのあとと、拡大率の違う画面へ移したあとに、倍率を合わせ直す。
+  win.webContents.on("did-finish-load", applyUiScale);
+  win.on("moved", applyUiScale);
   registerIpc();
 
   const devUrl = process.env["VITE_DEV_SERVER_URL"];
