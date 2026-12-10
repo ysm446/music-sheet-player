@@ -530,6 +530,58 @@ function panLabel(value: number): string {
   return value === 0 ? "中央" : `${value < 0 ? "左" : "右"} ${Math.abs(value)}`;
 }
 
+/** スライダーを動かしている間、つまみの上に値を出す吹き出し（全部のスライダーで 1 つを使い回す）。 */
+const sliderBubble = document.createElement("div");
+sliderBubble.className = "slider-bubble";
+sliderBubble.hidden = true;
+document.body.append(sliderBubble);
+let sliderBubbleTimer: number | undefined;
+/** つまみを押している間は出したままにする。 */
+let sliderBubbleHeld = false;
+/** いま吹き出しを出しているスライダー。 */
+let sliderBubbleInput: HTMLInputElement | undefined;
+/** 押していないとき（キーの操作、ダブルクリック）に、吹き出しを出しておく時間（ミリ秒）。 */
+const SLIDER_BUBBLE_TIME = 900;
+
+function hideSliderBubble(): void {
+  window.clearTimeout(sliderBubbleTimer);
+  sliderBubbleHeld = false;
+  sliderBubble.hidden = true;
+}
+window.addEventListener("pointerup", hideSliderBubble);
+window.addEventListener("pointercancel", hideSliderBubble);
+
+/** スライダーを動かしたときに、値（text が返す文字）を吹き出しで出すようにする。値を変える処理より後に呼ぶこと。 */
+function attachSliderBubble(input: HTMLInputElement, text: () => string): void {
+  const show = () => {
+    sliderBubbleInput = input;
+    const rect = input.getBoundingClientRect();
+    const range = Number(input.max) - Number(input.min);
+    const ratio = range > 0 ? (input.valueAsNumber - Number(input.min)) / range : 0;
+    sliderBubble.textContent = text();
+    // つまみの中心は、両端からつまみの半分（5px）だけ内側を動く（style.css）。
+    sliderBubble.style.left = `${rect.left + 5 + (rect.width - 10) * ratio}px`;
+    sliderBubble.style.top = `${rect.top - 4}px`;
+    sliderBubble.hidden = false;
+    window.clearTimeout(sliderBubbleTimer);
+    if (!sliderBubbleHeld) sliderBubbleTimer = window.setTimeout(hideSliderBubble, SLIDER_BUBBLE_TIME);
+  };
+  input.addEventListener("pointerdown", () => {
+    sliderBubbleInput = input;
+    sliderBubbleHeld = true;
+    // 押した場所へつまみが動いたあとの値を出す。
+    window.setTimeout(() => {
+      if (sliderBubbleHeld) show();
+    });
+  });
+  input.addEventListener("input", show);
+  input.addEventListener("dblclick", show);
+  // 別のスライダーを押したときは、前のスライダーがあとからフォーカスを失う。そのときは消さない。
+  input.addEventListener("blur", () => {
+    if (sliderBubbleInput === input) hideSliderBubble();
+  });
+}
+
 /**
  * 物理モデルのある楽器の見分け方。sound は instrument-sound の先頭、name はパート名、
  * programs は General MIDI のプログラム番号。上から順に調べる。
@@ -725,6 +777,7 @@ function renderParts(perf: Performance, scoreName: string, partSounds: string[])
           settings.removeItem(partVolumeKey(scoreName, part.index));
           applyVolume(100);
         });
+        attachSliderBubble(volume, () => `${volume.valueAsNumber}%`);
         volumeRow.append("音量", volume);
 
         // 左右の位置。ダブルクリックで既定の位置（バイオリン以外は中央）に戻す。
@@ -751,6 +804,7 @@ function renderParts(perf: Performance, scoreName: string, partSounds: string[])
           settings.removeItem(panKey(scoreName, part.index));
           applyPan(defaultPan(currentEngine, part.index));
         });
+        attachSliderBubble(pan, () => panLabel(pan.valueAsNumber));
         panRow.append("左右", pan);
         mixRow.append(volumeRow, panRow);
         li.append(mixRow);

@@ -608,6 +608,25 @@ input[type="range"]:disabled {
   background: var(--control-border);
 }
 
+/* スライダーを動かしている間、つまみの上に値を出す吹き出し（src/main.ts の attachSliderBubble）。 */
+.slider-bubble {
+  position: fixed;
+  z-index: 100;
+  transform: translate(-50%, -100%);
+  padding: 2px 6px;
+  border-radius: 4px;
+  background: var(--text);
+  color: var(--panel);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  pointer-events: none;
+}
+
+.slider-bubble[hidden] {
+  display: none;
+}
+
 /* 楽器とモデルのプルダウンを 1 行に並べる。モデルの欄は狭くする。 */
 .part-engine {
   display: flex;
