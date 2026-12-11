@@ -458,7 +458,7 @@ const INSTRUMENTS: { label: string; models: Engine[] }[] = [
   { label: "バイオリン", models: ["violin", "violin2", "violin3", "violin4"] },
   { label: "ビオラ", models: ["viola", "viola2", "viola3", "viola4"] },
   { label: "チェロ", models: ["cello", "cello2", "cello3", "cello4"] },
-  { label: "コントラバス", models: ["contrabass", "contrabass2", "contrabass3"] },
+  { label: "コントラバス", models: ["contrabass", "contrabass2", "contrabass3", "contrabass4"] },
   { label: "チェンバロ", models: ["harpsichord", "harpsichord2"] },
   { label: "フルート", models: ["flute"] },
 ];
@@ -513,7 +513,8 @@ function isBowedEngine(engine: Engine): boolean {
     engine === "cello4" ||
     engine === "contrabass" ||
     engine === "contrabass2" ||
-    engine === "contrabass3"
+    engine === "contrabass3" ||
+    engine === "contrabass4"
   );
 }
 

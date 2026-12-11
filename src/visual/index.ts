@@ -33,6 +33,7 @@ const VIEWS: Record<Engine, { create: (seed: number) => View; note: string }> = 
   contrabass: { create: (seed) => new BowedView([["G", 43], ["D", 38], ["A", 33], ["E", 28], ["C", 24]], "contrabass", seed), note: BOWED_NOTE },
   contrabass2: { create: (seed) => new BowedView([["G", 43], ["D", 38], ["A", 33], ["E", 28], ["C", 24]], "contrabass2", seed), note: BOWED_NOTE },
   contrabass3: { create: (seed) => new BowedView([["G", 43], ["D", 38], ["A", 33], ["E", 28], ["C", 24]], "contrabass3", seed), note: BOWED_NOTE },
+  contrabass4: { create: (seed) => new BowedView([["G", 43], ["D", 38], ["A", 33], ["E", 28], ["C", 24]], "contrabass4", seed), note: BOWED_NOTE },
   piano: { create: () => new KeyboardView({ minKey: 21, maxKey: 108 }), note: "上から見た弦。下が鍵盤、奥が駒。丸はハンマーが打った位置" },
   piano2: { create: () => new KeyboardView({ minKey: 21, maxKey: 108 }), note: "上から見た弦。下が鍵盤、奥が駒。丸はハンマーが打った位置" },
   harpsichord: { create: () => new KeyboardView({ minKey: 29, maxKey: 89 }), note: "上から見た弦。下が鍵盤、奥が駒。丸は爪がはじいた位置" },

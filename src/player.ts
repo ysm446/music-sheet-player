@@ -25,6 +25,7 @@ const MODELS = {
   contrabass: { url: bowedProcessorUrl, processor: "contrabass-processor" },
   contrabass2: { url: bowedProcessorUrl, processor: "contrabass2-processor" },
   contrabass3: { url: bowedProcessorUrl, processor: "contrabass3-processor" },
+  contrabass4: { url: bowedProcessorUrl, processor: "contrabass4-processor" },
   harpsichord: { url: harpsichordProcessorUrl, processor: "harpsichord-processor" },
   harpsichord2: { url: harpsichordProcessorUrl, processor: "harpsichord2-processor" },
   flute: { url: fluteProcessorUrl, processor: "flute-processor" },

@@ -214,7 +214,7 @@ export interface BowedInstrument {
    */
   clear?: boolean;
   /**
-   * アコースティック録音（木胴弦楽器の生演奏）の帯域傾斜と弓返しに合わせた調整にするか（`violin4` / `viola4` / `cello4`。enhanced と合わせて使う）。
+   * アコースティック録音（木胴弦楽器の生演奏）の帯域傾斜と弓返しに合わせた調整にするか（`violin4` / `viola4` / `cello4` / `contrabass4`。enhanced と合わせて使う）。
    * 主共鳴の谷を埋めて基音の太さを支え、エレキっぽさの原因になる中高域（バイオリン基準 1〜3.5 kHz）の張り出しを抑え、
    * 1 次駒ロールオフと広い松脂の空気帯域で高域の抜けを残す。同音連打は弦の振動を保ったまま区切り、短い音符にも運弓の弧を付ける。
    */
@@ -473,6 +473,24 @@ export const BOWED_INSTRUMENTS = {
     enhanced: true,
     clear: true,
   },
+  contrabass4: {
+    bodyScaleLow: 0.22,
+    bodyScaleHigh: 0.45,
+    bodyDetail: 0.85,
+    toneScale: 0.47,
+    bowHiss: 0.45,
+    vibratoRate: 4.5,
+    vibratoDepth: 0.004,
+    vibratoDelay: 0.25,
+    lowestOpen: 28,
+    openStrings: [28, 33, 38, 43],
+    fingerSpan: 4,
+    bowLength: 0.45,
+    // 中高域（0.4〜1.6 kHz）の倍音の張り出しを抑えて重厚な基音主体にしたぶん、全体の音量が contrabass2 / contrabass3 とそろうよう補正する。
+    outGain: [[24, 2.98], [30, 2.37], [36, 3.21], [42, 3.39], [50, 4.05], [58, 4.05], [66, 3.34], [72, 3.00]],
+    enhanced: true,
+    acoustic: true,
+  },
 } as const satisfies Record<string, BowedInstrument>;
 
 export type BowedInstrumentName = keyof typeof BOWED_INSTRUMENTS;
@@ -595,7 +613,7 @@ const CLEAR_ONSET_DARK = 0.5;
 const CLEAR_ONSET_TIME = 0.03;
 
 /**
- * アコースティック版（`acoustic`。`violin4` / `viola4` / `cello4`）の胴の主要共鳴（バイオリン基準。ほかの楽器は bodyScaleLow / bodyScaleHigh で下げる）。
+ * アコースティック版（`acoustic`。`violin4` / `viola4` / `cello4` / `contrabass4`）の胴の主要共鳴（バイオリン基準。ほかの楽器は bodyScaleLow / bodyScaleHigh で下げる）。
  * 250〜650 Hz（A0〜CBR〜B1-〜B1+）の間隔を詰めて基音の谷をなくし、木の箱の太さを主役にする。
  * 1〜3.5 kHz はピエゾ／エレキ的な硬さが出ないよう穏やかな右肩下がり＋控えめなブリッジヒルの高原に抑え、
  * 1 次ロールオフと合わせて高域の空気感を自然に残す。
@@ -1691,7 +1709,13 @@ export class BowedEngine implements InstrumentEngine {
     const bowVelScale = this.enhanced ? (bowUp ? ENHANCED_UP_VEL : ENHANCED_DOWN_VEL) : 1;
     voice.baseVel = ((bowVelocity(velocity) * position) / BOW_POSITION) * bowVelScale;
     let rawForce = bowForce(velocity, key);
-    if (this.instrument.acoustic && this.instrument.lowestOpen < 48) {
+    if (this.instrument.acoustic && this.instrument.lowestOpen < 36) {
+      // コントラバスの超低音弦（C1〜E1 は 1 周期 24〜31 ms）は強音で圧力が強すぎると弾き始めに潰れるため、強音側の過大圧を抑えて滑らかにする。
+      const vNorm = Math.min(127, Math.max(1, velocity)) / 127;
+      const softBoost = vNorm < 0.55 ? 1 + (0.45 * (0.55 - vNorm)) / 0.55 : 1 - 0.22 * ((vNorm - 0.55) / 0.45);
+      const smoothKeyScale = interp(key, [[24, 0.68], [36, 0.76], [48, 0.90], [58, 0.98], [72, 0.92]]) * softBoost;
+      rawForce = bowVelocity(velocity) * (BOW_FORCE_RATIO[0] + BOW_FORCE_RATIO[1] * vNorm) * smoothKeyScale + BOW_FORCE_OFFSET;
+    } else if (this.instrument.acoustic && this.instrument.lowestOpen < 48) {
       // チェロなどの低弦楽器では、バイオリン最低音に合わせて盛られた C3〜G3（48〜55）の中〜強音での過大弓圧（1.4〜1.5 倍）を
       // 適正範囲に均して弾き始めの圧潰（ギコギコ音）を防ぎつつ、指板寄りになる弱音では十分な保持圧を残して立ち上がり遅れを防ぐ。
       const vNorm = Math.min(127, Math.max(1, velocity)) / 127;
@@ -1731,7 +1755,10 @@ export class BowedEngine implements InstrumentEngine {
     // 弱い音ほど、弓をゆっくり動かし始める。改良版は下げ弓を少し速く、上げ弓を少し柔らかくする。
     const bowAttackScale = this.enhanced ? (bowUp ? ENHANCED_UP_ATTACK : ENHANCED_DOWN_ATTACK) : 1;
     let attack = interp(velocity, [[20, 0.07], [127, 0.025]]) * interp(key, ATTACK_BY_KEY) * (1 - BITE_ATTACK * voice.bite) * bowAttackScale;
-    if (this.instrument.acoustic && this.instrument.lowestOpen < 48) {
+    if (this.instrument.acoustic && this.instrument.lowestOpen < 36) {
+      // コントラバスの太い低音弦は 1 往復の周期より速く引っ張ると波が割れるため、低音ほどゆったり重厚に弓を動かし始める。
+      attack = interp(velocity, [[20, 0.068], [127, 0.038]]) * interp(key, [[24, 1.45], [36, 1.18], [48, 0.95], [64, 0.85]]) * (1 - 0.3 * voice.bite);
+    } else if (this.instrument.acoustic && this.instrument.lowestOpen < 48) {
       // 太い弦で弓速の立ち上がりが遅すぎると弾き始めに弓圧だけが先行してギコギコ鳴るため、適度な速さでヘルムホルツ運動に乗せる。
       attack = interp(velocity, [[20, 0.052], [127, 0.022]]) * interp(key, [[28, 1.3], [36, 1.18], [50, 1.0], [64, 0.9]]) * (1 - 0.38 * voice.bite);
     }
@@ -2088,9 +2115,12 @@ export class BowedEngine implements InstrumentEngine {
     // 高い弦は弓圧を素早く乗せ、太い低音弦（C3 以下）は慣性に合わせて自然に立ち上げる。
     // 低弦アコースティック版（チェロ等）は弓速と弓圧を同じペースで立ち上げ、弾き始めに圧力過多で弦が潰れる（ギコギコ鳴る）のを防ぐ。
     const deepAcoustic = acoustic && this.instrument.lowestOpen < 48;
-    const forceAttackSec = deepAcoustic
-      ? interp(v.key, [[28, 0.022], [43, 0.016], [55, 0.013], [69, 0.010]])
-      : interp(v.key, [[28, 0.018], [43, 0.0125], [55, 0.0075]]);
+    const bassAcoustic = acoustic && this.instrument.lowestOpen < 36;
+    const forceAttackSec = bassAcoustic
+      ? interp(v.key, [[24, 0.034], [36, 0.022], [48, 0.015], [64, 0.011]])
+      : deepAcoustic
+        ? interp(v.key, [[28, 0.022], [43, 0.016], [55, 0.013], [69, 0.010]])
+        : interp(v.key, [[28, 0.018], [43, 0.0125], [55, 0.0075]]);
     const enhancedForceCoef = enhanced ? 1 - Math.exp(-1 / (forceAttackSec * fs)) : this.forceCoef;
     let onsetAge = v.onsetAge;
     let pitchSettleCents = v.pitchSettleCents;
