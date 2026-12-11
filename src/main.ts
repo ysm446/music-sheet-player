@@ -455,9 +455,9 @@ function updateButtons(): void {
  */
 const INSTRUMENTS: { label: string; models: Engine[] }[] = [
   { label: "ピアノ", models: ["piano", "piano2"] },
-  { label: "バイオリン", models: ["violin", "violin2", "violin3"] },
-  { label: "ビオラ", models: ["viola", "viola2", "viola3"] },
-  { label: "チェロ", models: ["cello", "cello2", "cello3"] },
+  { label: "バイオリン", models: ["violin", "violin2", "violin3", "violin4"] },
+  { label: "ビオラ", models: ["viola", "viola2", "viola3", "viola4"] },
+  { label: "チェロ", models: ["cello", "cello2", "cello3", "cello4"] },
   { label: "コントラバス", models: ["contrabass", "contrabass2", "contrabass3"] },
   { label: "チェンバロ", models: ["harpsichord", "harpsichord2"] },
   { label: "フルート", models: ["flute"] },
@@ -502,12 +502,15 @@ function isBowedEngine(engine: Engine): boolean {
     engine === "violin" ||
     engine === "violin2" ||
     engine === "violin3" ||
+    engine === "violin4" ||
     engine === "viola" ||
     engine === "viola2" ||
     engine === "viola3" ||
+    engine === "viola4" ||
     engine === "cello" ||
     engine === "cello2" ||
     engine === "cello3" ||
+    engine === "cello4" ||
     engine === "contrabass" ||
     engine === "contrabass2" ||
     engine === "contrabass3"
@@ -526,7 +529,9 @@ function defaultEnsemble(part: Part, sound: string, totalParts: number): boolean
  * （以前は音源の中で付けていたずれと同じ向き・同じくらいの大きさ。スライダーの刻みに丸める）。ほかの楽器は中央。
  */
 function defaultPan(engine: Engine, partIndex: number): number {
-  return engine === "violin" || engine === "violin2" || engine === "violin3" ? Math.round((-28 * Math.sin(partIndex * 2.4)) / 5) * 5 : 0;
+  return engine === "violin" || engine === "violin2" || engine === "violin3" || engine === "violin4"
+    ? Math.round((-28 * Math.sin(partIndex * 2.4)) / 5) * 5
+    : 0;
 }
 
 function panLabel(value: number): string {
